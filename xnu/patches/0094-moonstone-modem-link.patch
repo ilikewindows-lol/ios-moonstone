@@ -1,0 +1,2662 @@
+--- a/iokit/Kernel/arm/MoonModem.cpp
++++ b/iokit/Kernel/arm/MoonModem.cpp
+@@ -7,8 +7,9 @@
+  *   the carveout (0x8B800000, 0x10000000) -> auth_and_reset -> wait for the modem's SMP2P
+  *   "slave-kernel" READY bit (SMEM item 435) and answer its IPA power query (item 428).
+  *
+- * Boot-arg modem=1 boots the modem, modem=2 only reads and checks the firmware. Firmware is read straight from the modem_a partition (LUN 4, FAT16, files
+- * at the fixed offsets in fw_files[]); it must match this phone's EFS partitions.
++ * Boot-arg modem=1 boots the modem, modem=2 only reads and checks the firmware. Firmware is read
++ * straight from the modem_a partition (LUN 4, FAT16) at the offsets in fw_files[]/fw_all[]; it
++ * must match this phone's EFS partitions.
+  * Rules (WIFI_RISKS.md): buffers TZ/the modem see are below 0xF0000000 (own pool, not the
+  * GPU's 0x90000000-0xD0000000), memory shared with the modem is write-combined (Normal NC:
+  * no cache upkeep, unaligned access ok), the carveout is mapped only while copying, the
+@@ -46,7 +47,7 @@
+ 
+ /* middle DDR bank, RAM the kernel does not manage; below 0xF0000000 for TZ/the modem */
+ #define MODEM_POOL_BASE     0xE0000000ull
+-#define MODEM_POOL_SIZE     0x00400000ull       /* 4 MB: metadata now, rmtfs/tftp later */
++#define MODEM_POOL_SIZE     0x00800000ull       /* 8 MB: metadata, SCM args, rmtfs buffer */
+ 
+ #define SMEM_PA             0x80900000ull       /* DTB smem@80900000 */
+ #define SMEM_SIZE           0x00200000u
+@@ -57,6 +58,7 @@
+ #define IPCC_PA             0x00208000ull       /* qcom,ipcc */
+ #define IPCC_SEND_ID        0x0c                /* IPCC_REG_SEND_ID: (client << 16) | signal */
+ #define IPCC_CLIENT_MPSS    2
++#define IPCC_SIGNAL_GLINK   0                   /* DTB glink-edge: mboxes = <&ipcc 2 0> */
+ #define IPCC_SIGNAL_SMP2P   2                   /* DTB smp2p-modem: mboxes = <&ipcc 2 2> */
+ 
+ #define ITEM_SMP2P_OUT      428                 /* apps -> modem */
+@@ -412,6 +414,2589 @@
+ 	return &e[o->valid - 1].value;
+ }
+ 
++static bool svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *data, uint32_t len);
++static void svc_announce(void);
++static void svc_summary(void);
++
++/* ---------------------------------------------------------------- GLINK over SMEM */
++
++/*
++ * After READY the modem talks GLINK through two SMEM FIFOs (items 478 descriptor, 479 our TX,
++ * 480 its TX), doorbell IPCC client 2 signal 0. One channel, "IPCRTR", carries QRTR. Port of
++ * topaz-woa drivers/TopazModem/Glink.c, polled from the watch thread (no interrupts).
++ */
++#define SMEM_GLINK_DESC     478
++#define SMEM_GLINK_FIFO_TX  479
++#define SMEM_GLINK_FIFO_RX  480
++#define GLINK_TX_SIZE       0x4000u
++#define GLINK_FEATURES      1                   /* INTENT_REUSE */
++
++#define CMD_VERSION         0
++#define CMD_VERSION_ACK     1
++#define CMD_OPEN            2
++#define CMD_CLOSE           3
++#define CMD_OPEN_ACK        4
++#define CMD_INTENT          5
++#define CMD_RX_DONE         6
++#define CMD_RX_INTENT_REQ   7
++#define CMD_RX_INTENT_REQ_ACK 8
++#define CMD_TX_DATA         9
++#define CMD_CLOSE_ACK       11
++#define CMD_TX_DATA_CONT    12
++#define CMD_READ_NOTIF      13
++#define CMD_RX_DONE_W_REUSE 14
++#define CMD_SIGNALS         15
++
++#define CHAN_NAME           "IPCRTR"
++#define CHAN_LCID           1
++#define OUR_INTENTS         8
++#define OUR_INTENT_SIZE     0x4400u
++
++#define QRTR_NODE_APPS      1
++#define QRTR_PORT_CTRL      0xFFFFFFFEu
++#define QRTR_NODE_BCAST     0xFFFFFFFFu
++#define QRTR_TYPE_DATA      1
++#define QRTR_TYPE_HELLO     2
++#define QRTR_TYPE_BYE       3
++#define QRTR_TYPE_NEW_SERVER 4
++#define QRTR_TYPE_DEL_SERVER 5
++#define QRTR_TYPE_DEL_CLIENT 6
++#define QRTR_TYPE_RESUME_TX 7
++#define QMI_SVC_WLFW        0x45
++
++struct glink_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++struct glink_data_hdr { struct glink_msg m; uint32_t chunk, left; } __attribute__((packed));
++struct qrtr_hdr_v1 { uint32_t version, type, src_node, src_port, confirm_rx, size, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_hdr_v2 { uint8_t version, type, flags, optlen; uint32_t size; uint16_t src_node, src_port, dst_node, dst_port; } __attribute__((packed));
++struct qrtr_ctrl { uint32_t cmd, a, b, c, d; } __attribute__((packed));
++
++static volatile uint32_t *g_desc;               /* [0] tx tail [1] tx head [2] rx tail [3] rx head */
++static uint8_t *g_tx, *g_rx;
++static uint32_t g_rx_len, g_features = GLINK_FEATURES, g_rcid, g_next_intent = 1;
++static bool g_remote_open, g_open_sent, g_open_acked, g_intents_sent, g_intent_req_sent;
++static struct { uint32_t id, size; bool used; } g_ri[256];
++static unsigned g_ri_count;
++static uint8_t g_asm[OUR_INTENT_SIZE];
++static uint32_t g_asm_len;
++static uint32_t q_ver = 1, q_modem_node = QRTR_NODE_BCAST;
++static bool q_hello_sent, q_hello_rx, q_announced;
++static struct { uint32_t svc, inst, node, port; } q_srv[64];
++static unsigned q_srv_count, g_rx_msgs, g_tx_msgs, q_resumes;
++static unsigned g_ms;                           /* watch time, for the log */
++
++static uint32_t
++rx_avail(void)
++{
++	uint32_t h = g_desc[3], t = g_desc[2];
++	return h >= t ? h - t : g_rx_len - t + h;
++}
++
++static void
++rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = g_desc[2] + off;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	uint32_t n1 = MIN(n, g_rx_len - t);
++	memcpy(dst, g_rx + t, n1);
++	if (n > n1) {
++		memcpy((uint8_t *)dst + n1, g_rx, n - n1);
++	}
++}
++
++static void
++rx_advance(uint32_t n)
++{
++	uint32_t t = g_desc[2] + n;
++	if (t >= g_rx_len) {
++		t -= g_rx_len;
++	}
++	mb();
++	g_desc[2] = t;
++}
++
++static uint32_t
++tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = MIN(n, GLINK_TX_SIZE - head);
++	memcpy(g_tx + head, src, n1);
++	if (n > n1) {
++		memcpy(g_tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GLINK_TX_SIZE ? head - GLINK_TX_SIZE : head;
++}
++
++static bool
++tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail = 0, avail = 0;
++	int n;
++
++	for (n = 0; n < 1000; n++) {
++		head = g_desc[1];
++		tail = g_desc[0];
++		avail = tail <= head ? GLINK_TX_SIZE - head + tail : tail - head;
++		avail = avail < 8 ? 0 : avail - 8;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		LOG("glink TX FIFO full (head %x tail %x)", head, tail);
++		return false;
++	}
++	head = tx_put(head, hdr, hlen);
++	if (dlen != 0) {
++		head = tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GLINK_TX_SIZE) {
++		head -= GLINK_TX_SIZE;
++	}
++	mb();
++	g_desc[1] = head;
++	mb();
++	*(volatile uint32_t *)(ipcc + IPCC_SEND_ID) = ((uint32_t)IPCC_CLIENT_MPSS << 16) | IPCC_SIGNAL_GLINK;
++	mb();
++	g_tx_msgs++;
++	return true;
++}
++
++static void
++send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct glink_msg m = { cmd, p1, p2 };
++	tx_write(&m, sizeof(m), NULL, 0);
++}
++
++static void
++send_open(void)
++{
++	struct { struct glink_msg m; char name[8]; } __attribute__((packed)) req = {};
++	req.m.cmd = CMD_OPEN;
++	req.m.p1 = CHAN_LCID;
++	req.m.p2 = sizeof(CHAN_NAME);
++	memcpy(req.name, CHAN_NAME, sizeof(CHAN_NAME));
++	tx_write(&req, sizeof(req), NULL, 0);
++	g_open_sent = true;
++}
++
++static void
++advertise_intents(uint32_t count, uint32_t size)
++{
++	struct { struct glink_msg m; uint32_t pair[2 * OUR_INTENTS]; } __attribute__((packed)) m = {};
++	m.m.cmd = CMD_INTENT;
++	m.m.p1 = CHAN_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < OUR_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = g_next_intent++;
++	}
++	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
++}
++
++static bool
++chan_up(void)
++{
++	return g_remote_open && g_open_acked;
++}
++
++static bool
++glink_try_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < g_ri_count; i++) {
++		if (!g_ri[i].used && g_ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == g_ri_count) {
++		if (!g_intent_req_sent) {
++			send_cmd(CMD_RX_INTENT_REQ, CHAN_LCID, len);
++			g_intent_req_sent = true;
++		}
++		return false;
++	}
++	struct glink_data_hdr h = { { CMD_TX_DATA, CHAN_LCID, g_ri[i].id }, len, 0 };
++	g_ri[i].used = true;
++	return tx_write(&h, sizeof(h), data, len);
++}
++
++/* packets wait here until the modem has a free RX intent for them */
++#define TXQ_LEN 64
++static struct { void *p; uint32_t len; } g_txq[TXQ_LEN];
++static unsigned g_txq_head, g_txq_tail, g_txq_drops;
++
++static void
++txq_pump(void)
++{
++	while (g_txq_head != g_txq_tail &&
++	    glink_try_send(g_txq[g_txq_head % TXQ_LEN].p, g_txq[g_txq_head % TXQ_LEN].len)) {
++		IOFree(g_txq[g_txq_head % TXQ_LEN].p, g_txq[g_txq_head % TXQ_LEN].len);
++		g_txq_head++;
++	}
++}
++
++static void
++glink_send(const void *data, uint32_t len)
++{
++	void *p;
++	if (g_txq_tail - g_txq_head >= TXQ_LEN || (p = IOMalloc(len)) == NULL) {
++		g_txq_drops++;
++		return;
++	}
++	memcpy(p, data, len);
++	g_txq[g_txq_tail % TXQ_LEN].p = p;
++	g_txq[g_txq_tail % TXQ_LEN].len = len;
++	g_txq_tail++;
++	txq_pump();
++}
++
++/* ---------------------------------------------------------------- QRTR */
++
++static void
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint32_t cap = (uint32_t)sizeof(struct qrtr_hdr_v1) + len + 4;
++	uint8_t *buf = (uint8_t *)IOMalloc(cap);
++	uint32_t n;
++
++	if (buf == NULL) {
++		return;
++	}
++	bzero(buf, cap);
++	if (q_ver == 2) {
++		struct qrtr_hdr_v2 *h = (struct qrtr_hdr_v2 *)buf;
++		h->version = 2;
++		h->type = (uint8_t)type;
++		h->flags = type == QRTR_TYPE_DATA ? 1 : 0;
++		h->size = len;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = (uint16_t)src_port;
++		h->dst_node = (uint16_t)dst_node;
++		h->dst_port = (uint16_t)dst_port;
++		n = sizeof(*h);
++	} else {
++		struct qrtr_hdr_v1 *h = (struct qrtr_hdr_v1 *)buf;
++		h->version = 1;
++		h->type = type;
++		h->src_node = QRTR_NODE_APPS;
++		h->src_port = src_port;
++		h->confirm_rx = type == QRTR_TYPE_DATA ? 1 : 0;   /* flow control: ask for RESUME_TX */
++		h->size = len;
++		h->dst_node = dst_node;
++		h->dst_port = dst_port;
++		n = sizeof(*h);
++	}
++	memcpy(buf + n, payload, len);
++	glink_send(buf, (n + len + 3) & ~3u);
++	IOFree(buf, cap);
++}
++
++static const char *
++svc_name(uint32_t svc)
++{
++	switch (svc) {
++	case 0x45: return "WLFW";
++	case 0x0E: return "rmtfs";
++	case 0x40: return "servreg-loc";
++	case 0x42: return "servreg-notif";
++	case 0x2B: return "ssctl";
++	case 0x31: return "ipa";
++	case 0x01: return "wds";
++	case 0x02: return "dms";
++	case 0x03: return "nas";
++	case 0x0B: return "uim";
++	case 0x1A: return "wda";
++	default:   return "";
++	}
++}
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++
++	if (len >= sizeof(struct qrtr_hdr_v1) && *(const uint32_t *)p == 1) {
++		const struct qrtr_hdr_v1 *h = (const struct qrtr_hdr_v1 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port;
++		dst_port = h->dst_port; size = h->size; hlen = sizeof(*h); confirm = h->confirm_rx;
++		q_ver = 1;
++	} else if (len >= sizeof(struct qrtr_hdr_v2) && p[0] == 2) {
++		const struct qrtr_hdr_v2 *h = (const struct qrtr_hdr_v2 *)p;
++		type = h->type; src_node = h->src_node; src_port = h->src_port;
++		dst_port = h->dst_port; size = h->size; hlen = sizeof(*h) + h->optlen * 4;
++		src_port = src_port == 0xFFFE ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xFFFE ? QRTR_PORT_CTRL : dst_port;
++		confirm = h->flags & 1;
++		q_ver = 2;
++	} else {
++		LOG("t=%u ms: qrtr: bad packet, %u bytes", g_ms, len);
++		return;
++	}
++	const struct qrtr_ctrl *c = (const struct qrtr_ctrl *)(p + hlen);
++
++	switch (type) {
++	case QRTR_TYPE_HELLO:
++		q_modem_node = src_node;
++		q_hello_rx = true;
++		q_hello_sent = false;                   /* (re)answer with our HELLO */
++		LOG("t=%u ms: qrtr v%u HELLO from node %u", g_ms, q_ver, src_node);
++		break;
++	case QRTR_TYPE_NEW_SERVER:
++		if (q_srv_count < sizeof(q_srv) / sizeof(q_srv[0])) {
++			q_srv[q_srv_count].svc = c->a;
++			q_srv[q_srv_count].inst = c->b;
++			q_srv[q_srv_count].node = c->c;
++			q_srv[q_srv_count].port = c->d;
++			q_srv_count++;
++		}
++		if (c->a == QMI_SVC_WLFW) {
++			LOG("t=%u ms: *** WLFW service 0x45 up: inst %x node %u port %x ***", g_ms, c->b, c->c, c->d);
++		} else if (c->a != 0) {
++			LOG("t=%u ms: service %x:%x port %x %s", g_ms, c->a, c->b, c->d, svc_name(c->a));
++		}
++		break;
++	case QRTR_TYPE_DATA:
++		if (confirm) {
++			/* the full 20-byte control packet (Linux qrtr_send_resume_tx): 12 bytes stalls the modem */
++			struct qrtr_ctrl r = { QRTR_TYPE_RESUME_TX, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(QRTR_TYPE_RESUME_TX, dst_port, src_node, src_port, &r, sizeof(r));
++		}
++		if (hlen + size <= len) {
++			(void)svc_rx(src_node, src_port, dst_port, p + hlen, size);
++		}
++		break;
++	case QRTR_TYPE_RESUME_TX:
++		q_resumes++;
++		break;
++	default:
++		break;
++	}
++}
++
++/* ---------------------------------------------------------------- GLINK RX */
++
++static bool
++rx_one(void)
++{
++	struct glink_msg m;
++	uint32_t avail = rx_avail(), n;
++
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	rx_peek(0, &m, sizeof(m));
++	g_rx_msgs++;
++	switch (m.cmd) {
++	case CMD_VERSION:
++		rx_advance(8);
++		LOG("t=%u ms: glink VERSION %u features %x", g_ms, m.p1, m.p2);
++		if (m.p1 != 0) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION_ACK, 1, g_features);
++		}
++		break;
++	case CMD_VERSION_ACK:
++		rx_advance(8);
++		LOG("t=%u ms: glink VERSION_ACK %u features %x", g_ms, m.p1, m.p2);
++		if (m.p1 != 0 && m.p2 != g_features) {
++			g_features &= m.p2;
++			send_cmd(CMD_VERSION, 1, g_features);
++		}
++		break;
++	case CMD_OPEN: {
++		char name[33] = {};
++		n = (8 + m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		rx_peek(8, name, MIN(m.p2, 32u));
++		rx_advance(n);
++		LOG("t=%u ms: glink modem OPEN \"%s\" rcid %u", g_ms, name, m.p1);
++		if (strcmp(name, CHAN_NAME) == 0) {
++			g_rcid = m.p1;
++			g_remote_open = true;
++			send_cmd(CMD_OPEN_ACK, (uint16_t)g_rcid, 0);
++			if (!g_open_sent) {
++				send_open();
++			}
++		}
++		break;
++	}
++	case CMD_OPEN_ACK:
++		rx_advance(8);
++		LOG("t=%u ms: glink OPEN_ACK lcid %u", g_ms, m.p1);
++		if (m.p1 == CHAN_LCID) {
++			g_open_acked = true;
++		}
++		break;
++	case CMD_CLOSE:
++		rx_advance(8);
++		LOG("t=%u ms: glink modem CLOSE rcid %u", g_ms, m.p1);
++		send_cmd(CMD_CLOSE_ACK, m.p1, 0);
++		if (m.p1 == g_rcid) {
++			g_remote_open = false;
++		}
++		break;
++	case CMD_INTENT:
++		n = (8 + 8 * m.p2 + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		for (uint32_t i = 0; i < m.p2; i++) {
++			uint32_t pair[2];
++			rx_peek(8 + 8 * i, pair, 8);
++			if (m.p1 == g_rcid && g_ri_count < sizeof(g_ri) / sizeof(g_ri[0])) {
++				g_ri[g_ri_count].size = pair[0];
++				g_ri[g_ri_count].id = pair[1];
++				g_ri[g_ri_count].used = false;
++				g_ri_count++;
++			}
++		}
++		rx_advance(n);
++		g_intent_req_sent = false;
++		break;
++	case CMD_RX_DONE:
++	case CMD_RX_DONE_W_REUSE:
++		rx_advance(8);
++		for (unsigned i = 0; i < g_ri_count; i++) {
++			if (g_ri[i].id == m.p2) {
++				if (m.cmd == CMD_RX_DONE_W_REUSE) {
++					g_ri[i].used = false;
++				} else {
++					g_ri[i] = g_ri[--g_ri_count];
++				}
++				break;
++			}
++		}
++		break;
++	case CMD_RX_INTENT_REQ:
++		rx_advance(8);
++		advertise_intents(1, MAX(m.p2, OUR_INTENT_SIZE));
++		send_cmd(CMD_RX_INTENT_REQ_ACK, CHAN_LCID, 1);
++		break;
++	case CMD_RX_INTENT_REQ_ACK:
++		rx_advance(8);
++		if (m.p2 == 0) {
++			g_intent_req_sent = false;      /* ask again on the next pump */
++		}
++		break;
++	case CMD_CLOSE_ACK:
++	case CMD_SIGNALS:
++		rx_advance(8);
++		break;
++	case CMD_READ_NOTIF:
++		rx_advance(8);
++		*(volatile uint32_t *)(ipcc + IPCC_SEND_ID) = ((uint32_t)IPCC_CLIENT_MPSS << 16) | IPCC_SIGNAL_GLINK;
++		mb();
++		break;
++	case CMD_TX_DATA:
++	case CMD_TX_DATA_CONT: {
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		rx_peek(8, hdr, 8);                     /* chunk_size, left_size */
++		n = (16 + hdr[0] + 7) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		if (m.cmd == CMD_TX_DATA) {
++			g_asm_len = 0;
++		}
++		if (g_asm_len + hdr[0] <= sizeof(g_asm)) {
++			rx_peek(16, g_asm + g_asm_len, hdr[0]);
++			g_asm_len += hdr[0];
++		}
++		rx_advance(n);
++		if (hdr[1] == 0) {
++			if (m.p1 == g_rcid) {
++				qrtr_rx(g_asm, g_asm_len);
++			}
++			if (g_features & 1) {
++				send_cmd(CMD_RX_DONE_W_REUSE, CHAN_LCID, m.p2);
++			} else {
++				send_cmd(CMD_RX_DONE, CHAN_LCID, m.p2);
++				advertise_intents(1, OUR_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		LOG("t=%u ms: glink unknown cmd %u (%x %x), RX stopped", g_ms, m.cmd, m.p1, m.p2);
++		g_rx = NULL;
++		return false;
++	}
++	return true;
++}
++
++static bool
++glink_start(struct smem_part_hdr *part)
++{
++	bool existed = smem_get(part, SMEM_GLINK_DESC, NULL) != NULL;
++
++	g_desc = (volatile uint32_t *)smem_alloc(part, SMEM_GLINK_DESC, 32);
++	g_tx = (uint8_t *)smem_alloc(part, SMEM_GLINK_FIFO_TX, GLINK_TX_SIZE);
++	if (g_desc == NULL || g_tx == NULL) {
++		LOG("glink: SMEM alloc failed (desc %p tx %p)", g_desc, g_tx);
++		return false;
++	}
++	LOG("glink: desc %s, our TX FIFO %u bytes", existed ? "made by the modem" : "ours", GLINK_TX_SIZE);
++	g_desc[2] = 0;                              /* rx tail */
++	g_desc[1] = 0;                              /* tx head */
++	mb();
++	send_cmd(CMD_VERSION, 1, g_features);
++	return true;
++}
++
++/* one pass, every millisecond from the watch loop */
++static void
++glink_poll(struct smem_part_hdr *part, unsigned ms)
++{
++	g_ms = ms;
++	if (g_rx == NULL && g_rx_msgs == 0) {
++		uint32_t sz = 0;
++		g_rx = (uint8_t *)smem_get(part, SMEM_GLINK_FIFO_RX, &sz);
++		if (g_rx != NULL) {
++			g_rx_len = sz;
++			LOG("t=%u ms: modem RX FIFO, %u bytes", ms, sz);
++		}
++	}
++	for (int i = 0; i < 64 && g_rx != NULL && rx_one(); i++) {
++	}
++	txq_pump();
++	if (chan_up() && !g_intents_sent) {
++		advertise_intents(OUR_INTENTS, OUR_INTENT_SIZE);
++		g_intents_sent = true;
++		LOG("t=%u ms: IPCRTR open both ways, %u intents sent", ms, OUR_INTENTS);
++	}
++	if (chan_up() && !q_hello_sent) {
++		struct qrtr_ctrl c = { QRTR_TYPE_HELLO, 0, 0, 0, 0 };
++		qrtr_send(QRTR_TYPE_HELLO, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
++		q_hello_sent = true;
++		LOG("t=%u ms: sent qrtr HELLO to node %x", ms, q_modem_node);
++		if (q_hello_rx && !q_announced) {
++			svc_announce();
++			q_announced = true;
++		}
++	}
++	/* nobody opened IPCRTR after 2 s: open it from our side */
++	if (ms >= 2000 && !g_open_sent && g_rx != NULL) {
++		LOG("t=%u ms: modem did not open IPCRTR, opening it", ms);
++		send_open();
++	}
++}
++
++static void
++glink_summary(void)
++{
++	LOG("glink: rx %u msgs, tx %u, chan %s, modem intents %u, txq %u drops %u; qrtr node %x hello %u, %u services, %u RESUME_TX",
++	    g_rx_msgs, g_tx_msgs, chan_up() ? "UP" : "down", g_ri_count, g_txq_tail - g_txq_head, g_txq_drops,
++	    q_modem_node, q_hello_rx, q_srv_count, q_resumes);
++	svc_summary();
++	for (unsigned i = 0; i < q_srv_count; i++) {
++		LOG("  service %x:%x node %u port %x %s", q_srv[i].svc, q_srv[i].inst, q_srv[i].node, q_srv[i].port, svc_name(q_srv[i].svc));
++	}
++}
++
++/* ---------------------------------------------------------------- host services */
++
++/*
++ * What the modem expects from the apps processor (linux-msm userspace daemons), port of
++ * topaz-woa drivers/TopazModem/ModemSvc.c:
++ *  - pd-mapper: QMI servreg-locator 0x40 v0x101, maps "wlan/fw" etc. to msm/modem/wlan_pd;
++ *  - tftp (QRTR service 4096): /readonly/firmware/image/... read-only from modem_a,
++ *    /readwrite/... kept in RAM for the session (dropped writes starve modem_cfg);
++ *  - rmtfs (QMI 14): the modem's EFS, read-only from modemst1/modemst2/fsc/fsg on UFS, into a
++ *    3 MB buffer in our pool assigned to the modem through TrustZone. Writes are not persisted.
++ */
++#define PORT_PDM            0x4001
++#define PORT_TFTP           0x4002
++#define PORT_RMTFS          0x4003
++#define PORT_SESS           0x4100
++#define QMI_REQ             0
++#define QMI_RESP            2
++
++/* generated from the moonstone NON-HLOS.bin (modem_a): 620 files, 620 extents */
++static const struct { uint32_t off, len; } fw_ext[] = {
++	{ 0x9f91000, 0x9d779 },
++	{ 0x21a5000, 0x4b4 },
++	{ 0x21a9000, 0x2068 },
++	{ 0x21ad000, 0x14f28 },
++	{ 0x21c5000, 0x5e980 },
++	{ 0x2225000, 0x1bc9cc },
++	{ 0x23e5000, 0x22078c },
++	{ 0x2609000, 0xbb8 },
++	{ 0x260d000, 0x4468 },
++	{ 0x2615000, 0x6fcc },
++	{ 0x261d000, 0x1304 },
++	{ 0x2621000, 0x104 },
++	{ 0x2625000, 0xf160 },
++	{ 0x2635000, 0x11b08 },
++	{ 0x2649000, 0xb9000 },
++	{ 0x2705000, 0x162dfc },
++	{ 0x2869000, 0x44004 },
++	{ 0x28b1000, 0x2880 },
++	{ 0x28b5000, 0x2978 },
++	{ 0x28b9000, 0xf17 },
++	{ 0x28bd000, 0x4218 },
++	{ 0x28c5000, 0xc3dc },
++	{ 0x28d5000, 0x435c0 },
++	{ 0x2919000, 0x81280 },
++	{ 0x299d000, 0xbc },
++	{ 0x29a1000, 0x6cd778 },
++	{ 0x3071000, 0x55860 },
++	{ 0x30c9000, 0xcc8 },
++	{ 0x30cd000, 0x13ffc },
++	{ 0x30e1000, 0x88000 },
++	{ 0x3169000, 0x4805 },
++	{ 0x3171000, 0x1214 },
++	{ 0x3175000, 0x293 },
++	{ 0x3179000, 0x5d57 },
++	{ 0x3181000, 0x3e96c },
++	{ 0x31c1000, 0x251c },
++	{ 0x15000, 0x193 },
++	{ 0x19000, 0x195 },
++	{ 0x1d000, 0x22b },
++	{ 0xa031000, 0x66d8 },
++	{ 0xa039000, 0x66d8 },
++	{ 0xa041000, 0x66d8 },
++	{ 0xa049000, 0x66d8 },
++	{ 0xa051000, 0x66d8 },
++	{ 0xa059000, 0x66d8 },
++	{ 0xa061000, 0x66d8 },
++	{ 0xa069000, 0x66d8 },
++	{ 0xa071000, 0x66d8 },
++	{ 0xa079000, 0x66d8 },
++	{ 0xa081000, 0x66d8 },
++	{ 0xa089000, 0x66d8 },
++	{ 0xa091000, 0x66d8 },
++	{ 0xa099000, 0x66d8 },
++	{ 0xa0a1000, 0x66d8 },
++	{ 0xa0a9000, 0x66d8 },
++	{ 0xa0b1000, 0x66d8 },
++	{ 0xa0b9000, 0x66d8 },
++	{ 0xa0c1000, 0x66d8 },
++	{ 0xa0c9000, 0x66d8 },
++	{ 0xa0d1000, 0x66d8 },
++	{ 0xa0d9000, 0x66d8 },
++	{ 0xa0e1000, 0x66d8 },
++	{ 0xa0e9000, 0x66d8 },
++	{ 0xa0f1000, 0x66d8 },
++	{ 0xa0f9000, 0x66d8 },
++	{ 0xa101000, 0x66d8 },
++	{ 0xa109000, 0x66d8 },
++	{ 0xa111000, 0x66d8 },
++	{ 0xa119000, 0x66d8 },
++	{ 0xa121000, 0x66d8 },
++	{ 0xa129000, 0x66d8 },
++	{ 0xa131000, 0x66d8 },
++	{ 0xa139000, 0x66d8 },
++	{ 0xa141000, 0x66d8 },
++	{ 0xa149000, 0x66d8 },
++	{ 0xa151000, 0x66d8 },
++	{ 0xa159000, 0x66d8 },
++	{ 0xa161000, 0x66d8 },
++	{ 0xa169000, 0x66d8 },
++	{ 0xa171000, 0x66d8 },
++	{ 0xa179000, 0x66d8 },
++	{ 0xa181000, 0x66d8 },
++	{ 0xa189000, 0x66d8 },
++	{ 0xa191000, 0x66d8 },
++	{ 0xa199000, 0x66d8 },
++	{ 0xa1a1000, 0x66d8 },
++	{ 0xa1a9000, 0x66d8 },
++	{ 0xa1b1000, 0x66d8 },
++	{ 0xa1b9000, 0x66d8 },
++	{ 0xa1c1000, 0x66d8 },
++	{ 0xa1c9000, 0x66d8 },
++	{ 0xa1d1000, 0x66d8 },
++	{ 0xa1d9000, 0x66d8 },
++	{ 0xa1e1000, 0x66d8 },
++	{ 0xa1e9000, 0x66d8 },
++	{ 0xa1f1000, 0x66d8 },
++	{ 0xa1f9000, 0x66d8 },
++	{ 0xa201000, 0x66d8 },
++	{ 0xa209000, 0x66d8 },
++	{ 0xa211000, 0x66d8 },
++	{ 0xa219000, 0x66d8 },
++	{ 0xa221000, 0x66d8 },
++	{ 0xa229000, 0x66d8 },
++	{ 0xa231000, 0x66d8 },
++	{ 0xa239000, 0x66d8 },
++	{ 0xa241000, 0x66d8 },
++	{ 0xa249000, 0x66d8 },
++	{ 0xa251000, 0x66d8 },
++	{ 0xa259000, 0x66d8 },
++	{ 0xa261000, 0x66d8 },
++	{ 0xa269000, 0x66d8 },
++	{ 0xa271000, 0x66d8 },
++	{ 0xa279000, 0x66d8 },
++	{ 0xa281000, 0x66d8 },
++	{ 0xa289000, 0x66d8 },
++	{ 0xa291000, 0x66d8 },
++	{ 0xa299000, 0x66d8 },
++	{ 0xa2a1000, 0x66d8 },
++	{ 0xa2a9000, 0x66d8 },
++	{ 0xa2b1000, 0x66d8 },
++	{ 0xa2b9000, 0x66d8 },
++	{ 0xa2c1000, 0x66d8 },
++	{ 0xa2c9000, 0x66d8 },
++	{ 0x31c5000, 0x134 },
++	{ 0x31c9000, 0x1b28 },
++	{ 0x31cd000, 0x877b },
++	{ 0x31d9000, 0x9a },
++	{ 0x31dd000, 0x230 },
++	{ 0x31e1000, 0x154 },
++	{ 0x31e5000, 0x98 },
++	{ 0x31e9000, 0x1b9c },
++	{ 0x31ed000, 0x1c5c },
++	{ 0x31f1000, 0x1d4 },
++	{ 0x31f5000, 0x1c18 },
++	{ 0x31f9000, 0x39998 },
++	{ 0x3235000, 0x1a07c },
++	{ 0x3251000, 0x44c },
++	{ 0x3255000, 0x211e3c },
++	{ 0x3469000, 0x5a7c },
++	{ 0x3471000, 0x6d404 },
++	{ 0x34e1000, 0xa98 },
++	{ 0x34e5000, 0xd694 },
++	{ 0x34f5000, 0x1dec },
++	{ 0x21000, 0x193 },
++	{ 0x25000, 0x200 },
++	{ 0x29000, 0x200 },
++	{ 0x2d000, 0x200 },
++	{ 0x34f9000, 0x200 },
++	{ 0x34fd000, 0x1b28 },
++	{ 0x3501000, 0x723c },
++	{ 0x3509000, 0xe6 },
++	{ 0x350d000, 0xc78 },
++	{ 0x3511000, 0x168 },
++	{ 0x3515000, 0x130 },
++	{ 0x3519000, 0x17f6 },
++	{ 0x351d000, 0x1d28 },
++	{ 0x3521000, 0x200 },
++	{ 0x3525000, 0x4dd8 },
++	{ 0x352d000, 0x9a6d },
++	{ 0x3539000, 0xe7 },
++	{ 0x353d000, 0x380 },
++	{ 0x3541000, 0x1c0 },
++	{ 0x3545000, 0x130 },
++	{ 0x3549000, 0x2121 },
++	{ 0x354d000, 0x4fd8 },
++	{ 0x3555000, 0x200 },
++	{ 0x3559000, 0x1b28 },
++	{ 0x355d000, 0x1a0a00 },
++	{ 0x3701000, 0x144 },
++	{ 0x3705000, 0x1038e0 },
++	{ 0x3809000, 0x468 },
++	{ 0x380d000, 0x130 },
++	{ 0x3811000, 0x24635 },
++	{ 0x3839000, 0x1d28 },
++	{ 0x383d000, 0x134 },
++	{ 0x3841000, 0x1b28 },
++	{ 0x3845000, 0x4c35c0 },
++	{ 0x3d09000, 0x9b },
++	{ 0x3d0d000, 0x2a5484 },
++	{ 0x3fb5000, 0x248 },
++	{ 0x3fb9000, 0xa8 },
++	{ 0x3fbd000, 0x2d453 },
++	{ 0x3fed000, 0x1c5c },
++	{ 0x3ff1000, 0x134 },
++	{ 0x3ff5000, 0x1b28 },
++	{ 0x3ff9000, 0x50f0 },
++	{ 0x4001000, 0xc4 },
++	{ 0x4005000, 0x22c },
++	{ 0x4009000, 0xf8 },
++	{ 0x400d000, 0x98 },
++	{ 0x4011000, 0xd93 },
++	{ 0x4015000, 0x1c5c },
++	{ 0x9b11000, 0x1642 },
++	{ 0x9b15000, 0x2ec8e },
++	{ 0x4019000, 0x200 },
++	{ 0x401d000, 0x1b28 },
++	{ 0x4021000, 0x541d },
++	{ 0x4029000, 0xc2 },
++	{ 0x402d000, 0x388 },
++	{ 0x4031000, 0x1c0 },
++	{ 0x4035000, 0x130 },
++	{ 0x4039000, 0x137d },
++	{ 0x403d000, 0x1d28 },
++	{ 0x4041000, 0x200 },
++	{ 0x4045000, 0x1a90 },
++	{ 0x4049000, 0xbdb2 },
++	{ 0x4055000, 0xc5 },
++	{ 0x4059000, 0x4c60 },
++	{ 0x4061000, 0x180 },
++	{ 0x4065000, 0x130 },
++	{ 0x4069000, 0x10a9 },
++	{ 0x406d000, 0x1c90 },
++	{ 0x4071000, 0x134 },
++	{ 0x4075000, 0x1b28 },
++	{ 0x4079000, 0x2bcd4 },
++	{ 0x40a5000, 0x92 },
++	{ 0x40a9000, 0xe420 },
++	{ 0x40b9000, 0x1b0 },
++	{ 0x40bd000, 0x98 },
++	{ 0x40c1000, 0x6ab1 },
++	{ 0x40c9000, 0x1c5c },
++	{ 0x40cd000, 0x134 },
++	{ 0x40d1000, 0x1b28 },
++	{ 0x40d5000, 0xc5b1 },
++	{ 0x40e5000, 0x93 },
++	{ 0x40e9000, 0xa04 },
++	{ 0x40ed000, 0x17c },
++	{ 0x40f1000, 0x98 },
++	{ 0x40f5000, 0x238a },
++	{ 0x40f9000, 0x1c5c },
++	{ 0x40fd000, 0x4b4 },
++	{ 0x4101000, 0x2068 },
++	{ 0x4105000, 0x2930 },
++	{ 0x4109000, 0x2460 },
++	{ 0x410d000, 0x3bd40 },
++	{ 0x4149000, 0x2c0a0 },
++	{ 0x4179000, 0x3e480 },
++	{ 0x41b9000, 0xe3b0 },
++	{ 0x41c9000, 0x2380c },
++	{ 0x41ed000, 0x60064 },
++	{ 0x4251000, 0x29aadc },
++	{ 0x44ed000, 0x9140 },
++	{ 0x44f9000, 0x6000 },
++	{ 0x4501000, 0x290630 },
++	{ 0x4795000, 0x40000 },
++	{ 0x47d5000, 0x39c000 },
++	{ 0x4b71000, 0x23aeb8 },
++	{ 0x4dad000, 0xa9cb0 },
++	{ 0x4e59000, 0x2c1000 },
++	{ 0x511d000, 0x96e688 },
++	{ 0x5a8d000, 0xd0b994 },
++	{ 0x6799000, 0x7cc3ea },
++	{ 0x6f69000, 0x19180 },
++	{ 0x6f85000, 0x241e040 },
++	{ 0x93a5000, 0x118417 },
++	{ 0x94c1000, 0x17000 },
++	{ 0x94d9000, 0x2d },
++	{ 0x94dd000, 0xfa8 },
++	{ 0x94e1000, 0x14044 },
++	{ 0x94f9000, 0x1378 },
++	{ 0x94fd000, 0xb0 },
++	{ 0x9501000, 0x72f48 },
++	{ 0x9575000, 0x104 },
++	{ 0x9579000, 0x251c },
++	{ 0x605000, 0x3b },
++	{ 0x621000, 0x6ae8 },
++	{ 0x62d000, 0x6aec },
++	{ 0x639000, 0x69d8 },
++	{ 0x645000, 0x6ae8 },
++	{ 0x651000, 0x594c },
++	{ 0x65d000, 0x58cc },
++	{ 0x66d000, 0x65c0 },
++	{ 0x679000, 0x65bc },
++	{ 0x681000, 0x3b },
++	{ 0x685000, 0x20 },
++	{ 0x689000, 0x17c },
++	{ 0x68d000, 0x3d },
++	{ 0x691000, 0x3b },
++	{ 0x6ad000, 0xba74 },
++	{ 0x6c5000, 0xb98c },
++	{ 0x6e1000, 0xc4f8 },
++	{ 0x6f9000, 0x11e98 },
++	{ 0x719000, 0xc318 },
++	{ 0x731000, 0x10968 },
++	{ 0x74d000, 0xe680 },
++	{ 0x765000, 0x10dd8 },
++	{ 0x781000, 0xcd00 },
++	{ 0x79d000, 0xc49c },
++	{ 0x7b9000, 0xc424 },
++	{ 0x7d9000, 0xcefc },
++	{ 0x7f1000, 0xd248 },
++	{ 0x809000, 0xcb10 },
++	{ 0x829000, 0xe448 },
++	{ 0x845000, 0xe474 },
++	{ 0x85d000, 0x6b04 },
++	{ 0x869000, 0xd170 },
++	{ 0x87d000, 0x5e1c },
++	{ 0x889000, 0x6b0c },
++	{ 0x895000, 0xc990 },
++	{ 0x8a9000, 0xcbd8 },
++	{ 0x8bd000, 0x6b04 },
++	{ 0x8c9000, 0x6010 },
++	{ 0x8d5000, 0x5e70 },
++	{ 0x8e9000, 0xc2d0 },
++	{ 0x8fd000, 0x1380c },
++	{ 0x915000, 0x1375c },
++	{ 0x931000, 0xb778 },
++	{ 0x941000, 0xf000 },
++	{ 0x955000, 0xe874 },
++	{ 0x969000, 0xbc50 },
++	{ 0x979000, 0xbb0c },
++	{ 0x989000, 0xb5f4 },
++	{ 0x999000, 0xf1d8 },
++	{ 0x9b5000, 0xc324 },
++	{ 0x9d1000, 0x6a98 },
++	{ 0x9dd000, 0xd5b0 },
++	{ 0x9f5000, 0x57c0 },
++	{ 0xa09000, 0xcd54 },
++	{ 0xa29000, 0xc508 },
++	{ 0xa45000, 0xc348 },
++	{ 0xa61000, 0xc254 },
++	{ 0xa75000, 0xc7bc },
++	{ 0xa89000, 0xc138 },
++	{ 0xa9d000, 0xc294 },
++	{ 0xab1000, 0xccd8 },
++	{ 0xac5000, 0xc688 },
++	{ 0xae1000, 0xc834 },
++	{ 0xafd000, 0xc3c0 },
++	{ 0xb19000, 0xdd34 },
++	{ 0xb2d000, 0xe5d0 },
++	{ 0xb41000, 0xdb78 },
++	{ 0xb55000, 0xe1d8 },
++	{ 0xb69000, 0xdbb4 },
++	{ 0xb7d000, 0xd7c0 },
++	{ 0xb91000, 0xd628 },
++	{ 0xba5000, 0xda18 },
++	{ 0xbb9000, 0xdf74 },
++	{ 0xbcd000, 0xd604 },
++	{ 0xbe1000, 0xb4c8 },
++	{ 0xbf5000, 0xd59c },
++	{ 0xc0d000, 0xcfc0 },
++	{ 0xc29000, 0xc350 },
++	{ 0xc3d000, 0xcfa4 },
++	{ 0xc59000, 0xbd94 },
++	{ 0xc71000, 0xcbe0 },
++	{ 0xc8d000, 0xc038 },
++	{ 0xca1000, 0xcad4 },
++	{ 0xcb5000, 0xdca4 },
++	{ 0xcc9000, 0xc958 },
++	{ 0xcdd000, 0xd350 },
++	{ 0xcf1000, 0xc310 },
++	{ 0xd0d000, 0xc75c },
++	{ 0xd29000, 0xc8c8 },
++	{ 0xd45000, 0xcfb4 },
++	{ 0xd61000, 0xc348 },
++	{ 0xd7d000, 0xd278 },
++	{ 0xd99000, 0xc350 },
++	{ 0xdb5000, 0xc354 },
++	{ 0xdd1000, 0xc7e4 },
++	{ 0xded000, 0xc520 },
++	{ 0xe09000, 0xc58c },
++	{ 0xe25000, 0xc91c },
++	{ 0xe39000, 0xc4e4 },
++	{ 0xe55000, 0xd0a0 },
++	{ 0xe71000, 0xc7d8 },
++	{ 0xe8d000, 0xc770 },
++	{ 0xea1000, 0xc560 },
++	{ 0xeb5000, 0xe1bc },
++	{ 0xec9000, 0xc4f8 },
++	{ 0xedd000, 0xc38c },
++	{ 0xef1000, 0xe6a4 },
++	{ 0xf05000, 0xc520 },
++	{ 0xf19000, 0xd460 },
++	{ 0xf2d000, 0xc92c },
++	{ 0xf41000, 0xea24 },
++	{ 0xf5d000, 0xdf54 },
++	{ 0xf79000, 0xd040 },
++	{ 0xf95000, 0xc7d8 },
++	{ 0xfb1000, 0xc9d8 },
++	{ 0xfc5000, 0xc540 },
++	{ 0xfe1000, 0xc0d0 },
++	{ 0xffd000, 0xc884 },
++	{ 0x1019000, 0xc354 },
++	{ 0x1035000, 0xd378 },
++	{ 0x1051000, 0xc67c },
++	{ 0x106d000, 0xc244 },
++	{ 0x1081000, 0xc23c },
++	{ 0x109d000, 0xbfe8 },
++	{ 0x10ad000, 0xbbe0 },
++	{ 0x10bd000, 0xce0c },
++	{ 0x10d1000, 0xe434 },
++	{ 0x10e5000, 0xc4e4 },
++	{ 0x10f9000, 0xb94c },
++	{ 0x1111000, 0xd874 },
++	{ 0x1125000, 0xc82c },
++	{ 0x1139000, 0xdb58 },
++	{ 0x114d000, 0xd1c0 },
++	{ 0x1161000, 0xc780 },
++	{ 0x117d000, 0xd358 },
++	{ 0x1191000, 0xd8c8 },
++	{ 0x11ad000, 0xc354 },
++	{ 0x11c9000, 0xcbe0 },
++	{ 0x11e5000, 0xc478 },
++	{ 0x11f9000, 0xd218 },
++	{ 0x120d000, 0xd190 },
++	{ 0x1221000, 0xc004 },
++	{ 0x1235000, 0xc82c },
++	{ 0x1249000, 0xbff0 },
++	{ 0x1261000, 0xbfa8 },
++	{ 0x1271000, 0xc350 },
++	{ 0x1285000, 0xd994 },
++	{ 0x1299000, 0xc350 },
++	{ 0x12ad000, 0xd2bc },
++	{ 0x12c1000, 0xd2e8 },
++	{ 0x12dd000, 0xc8a0 },
++	{ 0x12f9000, 0xd018 },
++	{ 0x1315000, 0xc980 },
++	{ 0x1329000, 0xcd30 },
++	{ 0x133d000, 0xd100 },
++	{ 0x1351000, 0xab70 },
++	{ 0x1361000, 0xcf44 },
++	{ 0x1375000, 0xce34 },
++	{ 0x1389000, 0xcb18 },
++	{ 0x13a5000, 0xd708 },
++	{ 0x13b9000, 0x693c },
++	{ 0x13c9000, 0xc934 },
++	{ 0x13dd000, 0xdff4 },
++	{ 0x13f1000, 0xaacc },
++	{ 0x1401000, 0xccc8 },
++	{ 0x1415000, 0xadd0 },
++	{ 0x1425000, 0xcf5c },
++	{ 0x1439000, 0xc6b8 },
++	{ 0x144d000, 0xc6c4 },
++	{ 0x1461000, 0xd190 },
++	{ 0x147d000, 0xbc74 },
++	{ 0x1495000, 0xd34c },
++	{ 0x14b1000, 0xd284 },
++	{ 0x14c5000, 0xc01c },
++	{ 0x14d9000, 0xcb84 },
++	{ 0x14f5000, 0xc4ac },
++	{ 0x1511000, 0xa070 },
++	{ 0x1525000, 0xa8bc },
++	{ 0x1539000, 0xa8dc },
++	{ 0x1555000, 0xd380 },
++	{ 0x1569000, 0x3a20 },
++	{ 0x1579000, 0xfc18 },
++	{ 0x158d000, 0xcb80 },
++	{ 0x15a1000, 0x15390 },
++	{ 0x15c5000, 0xc4f0 },
++	{ 0x15d9000, 0x13020 },
++	{ 0x15f9000, 0xc320 },
++	{ 0x1615000, 0xbf50 },
++	{ 0x162d000, 0xa540 },
++	{ 0x1645000, 0xa900 },
++	{ 0x1655000, 0xec10 },
++	{ 0x1671000, 0xc4f0 },
++	{ 0x168d000, 0xc520 },
++	{ 0x16a1000, 0xc6d8 },
++	{ 0x16c1000, 0xc540 },
++	{ 0x16dd000, 0xd53c },
++	{ 0x16f9000, 0xd168 },
++	{ 0x1715000, 0xc8c8 },
++	{ 0x1731000, 0xc28c },
++	{ 0x174d000, 0xcf54 },
++	{ 0x1769000, 0xc4a0 },
++	{ 0x1785000, 0xcfec },
++	{ 0x17a5000, 0xc344 },
++	{ 0x17b9000, 0xf280 },
++	{ 0x17cd000, 0xeff4 },
++	{ 0x17e1000, 0xefd8 },
++	{ 0x17f5000, 0x7774 },
++	{ 0x1801000, 0x14710 },
++	{ 0x1825000, 0xc120 },
++	{ 0x1841000, 0xc348 },
++	{ 0x185d000, 0xd324 },
++	{ 0x1879000, 0x5a94 },
++	{ 0x188d000, 0xd170 },
++	{ 0x18a9000, 0x50ac },
++	{ 0x18bd000, 0xcbe0 },
++	{ 0x18d5000, 0xf870 },
++	{ 0x18e9000, 0xf864 },
++	{ 0x18fd000, 0xf86c },
++	{ 0x1911000, 0xf86c },
++	{ 0x1929000, 0xe850 },
++	{ 0x1945000, 0xcf24 },
++	{ 0x195d000, 0xcfe4 },
++	{ 0x1975000, 0x1367c },
++	{ 0x198d000, 0xaa5c },
++	{ 0x199d000, 0x14f30 },
++	{ 0x19c1000, 0xc928 },
++	{ 0x19dd000, 0xc338 },
++	{ 0x19f9000, 0xbfd0 },
++	{ 0x1a11000, 0x36a8 },
++	{ 0x1a25000, 0xc334 },
++	{ 0x1a41000, 0xea78 },
++	{ 0x1a59000, 0xc0bc },
++	{ 0x1a75000, 0xbde4 },
++	{ 0x1a89000, 0xc338 },
++	{ 0x1aa5000, 0xdbc8 },
++	{ 0x1ac1000, 0xce20 },
++	{ 0x1add000, 0xc8c4 },
++	{ 0x1af9000, 0xc0c4 },
++	{ 0x1b15000, 0xc33c },
++	{ 0x1b2d000, 0xcfac },
++	{ 0x1b49000, 0xc3a8 },
++	{ 0x1b65000, 0xc034 },
++	{ 0x1b81000, 0xd9b8 },
++	{ 0x1b9d000, 0xc9b0 },
++	{ 0x1bb9000, 0xd394 },
++	{ 0x1bd5000, 0xbf50 },
++	{ 0x1bed000, 0xc9bc },
++	{ 0x1c09000, 0xd1a4 },
++	{ 0x1c25000, 0xa4e4 },
++	{ 0x1c3d000, 0xbf24 },
++	{ 0x1c55000, 0xcd78 },
++	{ 0x1c71000, 0xc11c },
++	{ 0x1c8d000, 0x1241c },
++	{ 0x1ca5000, 0xc3a0 },
++	{ 0x1cc1000, 0xc920 },
++	{ 0x1cd1000, 0xc774 },
++	{ 0x1ced000, 0xc104 },
++	{ 0x1d05000, 0xc418 },
++	{ 0x1d21000, 0xc470 },
++	{ 0x1d3d000, 0xa424 },
++	{ 0x1d55000, 0xc570 },
++	{ 0x1d71000, 0xc464 },
++	{ 0x1d8d000, 0xcb74 },
++	{ 0x1da9000, 0xc228 },
++	{ 0x1dc5000, 0xc778 },
++	{ 0x1de1000, 0xc4a0 },
++	{ 0x1df9000, 0xbec0 },
++	{ 0x1e0d000, 0xc128 },
++	{ 0x1e21000, 0xc094 },
++	{ 0x1e3d000, 0xbda4 },
++	{ 0x1e51000, 0xabc4 },
++	{ 0x1e5d000, 0x20 },
++	{ 0x1e61000, 0x379c },
++	{ 0x1e65000, 0x3444 },
++	{ 0x1e6d000, 0x2f318 },
++	{ 0x1e9d000, 0x31944 },
++	{ 0x1ed1000, 0x3a4b0 },
++	{ 0x1f0d000, 0x2f318 },
++	{ 0x1f3d000, 0x71fd8 },
++	{ 0x1fb1000, 0x6bb58 },
++	{ 0x201d000, 0xd5cb0 },
++	{ 0x20f5000, 0xacec0 },
++	{ 0x5f1000, 0x2cf },
++	{ 0x9f8d000, 0x2c9 },
++	{ 0x957d000, 0x134 },
++	{ 0x9581000, 0x1b28 },
++	{ 0x9585000, 0x496c8 },
++	{ 0x95d1000, 0x98 },
++	{ 0x95d5000, 0x3a34 },
++	{ 0x95d9000, 0x22c },
++	{ 0x95dd000, 0x98 },
++	{ 0x95e1000, 0xaf01 },
++	{ 0x95ed000, 0x1c5c },
++	{ 0xa2d1000, 0x4b94 },
++	{ 0x9b45000, 0x4d574 },
++	{ 0x95f1000, 0x134 },
++	{ 0x95f5000, 0x1b28 },
++	{ 0x95f9000, 0x5599 },
++	{ 0x9601000, 0x98 },
++	{ 0x9605000, 0x464 },
++	{ 0x9609000, 0xe4 },
++	{ 0x960d000, 0x98 },
++	{ 0x9611000, 0x109b },
++	{ 0x9615000, 0x1c5c },
++	{ 0x9619000, 0x134 },
++	{ 0x961d000, 0x1b28 },
++	{ 0x9621000, 0x3ec84 },
++	{ 0x9661000, 0xcc },
++	{ 0x9665000, 0x16853c },
++	{ 0x97d1000, 0x4bc },
++	{ 0x97d5000, 0x98 },
++	{ 0x97d9000, 0xa7ef },
++	{ 0x97e5000, 0x1c5c },
++	{ 0x97e9000, 0x200 },
++	{ 0x97ed000, 0x1b28 },
++	{ 0x97f1000, 0x4ab60 },
++	{ 0x983d000, 0xf8 },
++	{ 0x9841000, 0x16ab50 },
++	{ 0x99ad000, 0x978 },
++	{ 0x99b1000, 0x130 },
++	{ 0x99b5000, 0x133c5 },
++	{ 0x99c9000, 0x1d28 },
++	{ 0x99cd000, 0x200 },
++	{ 0x99d1000, 0x1b28 },
++	{ 0x99d5000, 0xce6d },
++	{ 0x99e5000, 0xc2 },
++	{ 0x99e9000, 0x840 },
++	{ 0x99ed000, 0x288 },
++	{ 0x99f1000, 0x130 },
++	{ 0x99f5000, 0x1b48 },
++	{ 0x99f9000, 0x1d28 },
++	{ 0x35000, 0x5b852c },
++	{ 0x99fd000, 0x2b4 },
++	{ 0x9a01000, 0x1d68 },
++	{ 0x9a05000, 0x124 },
++	{ 0x9a09000, 0x14 },
++	{ 0x9a0d000, 0x14 },
++	{ 0x9a11000, 0x14 },
++	{ 0x9a15000, 0x14 },
++	{ 0x9a19000, 0x18 },
++	{ 0x9a1d000, 0x10 },
++	{ 0x9a21000, 0xa8390 },
++	{ 0x9acd000, 0xdad0 },
++	{ 0x9add000, 0x20 },
++	{ 0x9ae1000, 0x201c },
++	{ 0x9ae9000, 0x134 },
++	{ 0x9aed000, 0x1b28 },
++	{ 0x9af1000, 0x7c8b },
++	{ 0x9af9000, 0xbb },
++	{ 0x9afd000, 0x338 },
++	{ 0x9b01000, 0x114 },
++	{ 0x9b05000, 0x98 },
++	{ 0x9b09000, 0x157f },
++	{ 0x9b0d000, 0x1c5c },
++	{ 0x9b95000, 0x2b2bd },
++	{ 0x9bc1000, 0x3cbde8 },
++};
++static const struct { const char *path; uint32_t size; uint16_t ext, next; } fw_all[] = {
++	{ "image/Data.msc", 0x9d779, 0, 1 },
++	{ "image/adsp.b00", 0x4b4, 1, 1 },
++	{ "image/adsp.b01", 0x2068, 2, 1 },
++	{ "image/adsp.b02", 0x14f28, 3, 1 },
++	{ "image/adsp.b03", 0x5e980, 4, 1 },
++	{ "image/adsp.b04", 0x1bc9cc, 5, 1 },
++	{ "image/adsp.b05", 0x22078c, 6, 1 },
++	{ "image/adsp.b06", 0xbb8, 7, 1 },
++	{ "image/adsp.b07", 0x4468, 8, 1 },
++	{ "image/adsp.b08", 0x6fcc, 9, 1 },
++	{ "image/adsp.b09", 0x1304, 10, 1 },
++	{ "image/adsp.b10", 0x104, 11, 1 },
++	{ "image/adsp.b12", 0xf160, 12, 1 },
++	{ "image/adsp.b13", 0x11b08, 13, 1 },
++	{ "image/adsp.b14", 0xb9000, 14, 1 },
++	{ "image/adsp.b15", 0x162dfc, 15, 1 },
++	{ "image/adsp.b16", 0x44004, 16, 1 },
++	{ "image/adsp.b17", 0x2880, 17, 1 },
++	{ "image/adsp.b18", 0x2978, 18, 1 },
++	{ "image/adsp.b19", 0xf17, 19, 1 },
++	{ "image/adsp.b20", 0x4218, 20, 1 },
++	{ "image/adsp.b21", 0xc3dc, 21, 1 },
++	{ "image/adsp.b22", 0x435c0, 22, 1 },
++	{ "image/adsp.b23", 0x81280, 23, 1 },
++	{ "image/adsp.b24", 0xbc, 24, 1 },
++	{ "image/adsp.b25", 0x6cd778, 25, 1 },
++	{ "image/adsp.b26", 0x55860, 26, 1 },
++	{ "image/adsp.b27", 0xcc8, 27, 1 },
++	{ "image/adsp.b28", 0x13ffc, 28, 1 },
++	{ "image/adsp.b29", 0x88000, 29, 1 },
++	{ "image/adsp.b30", 0x4805, 30, 1 },
++	{ "image/adsp.b31", 0x1214, 31, 1 },
++	{ "image/adsp.b32", 0x293, 32, 1 },
++	{ "image/adsp.b33", 0x5d57, 33, 1 },
++	{ "image/adsp.b34", 0x3e96c, 34, 1 },
++	{ "image/adsp.mdt", 0x251c, 35, 1 },
++	{ "image/adspr.jsn", 0x193, 36, 1 },
++	{ "image/adsps.jsn", 0x195, 37, 1 },
++	{ "image/adspua.jsn", 0x22b, 38, 1 },
++	{ "image/bdwlan.102", 0x66d8, 39, 1 },
++	{ "image/bdwlan.104", 0x66d8, 40, 1 },
++	{ "image/bdwlan.105", 0x66d8, 41, 1 },
++	{ "image/bdwlan.106", 0x66d8, 42, 1 },
++	{ "image/bdwlan.107", 0x66d8, 43, 1 },
++	{ "image/bdwlan.108", 0x66d8, 44, 1 },
++	{ "image/bdwlan.109", 0x66d8, 45, 1 },
++	{ "image/bdwlan.10b", 0x66d8, 46, 1 },
++	{ "image/bdwlan.10c", 0x66d8, 47, 1 },
++	{ "image/bdwlan.10e", 0x66d8, 48, 1 },
++	{ "image/bdwlan.10f", 0x66d8, 49, 1 },
++	{ "image/bdwlan.111", 0x66d8, 50, 1 },
++	{ "image/bdwlan.201", 0x66d8, 51, 1 },
++	{ "image/bdwlan.202", 0x66d8, 52, 1 },
++	{ "image/bdwlan.203", 0x66d8, 53, 1 },
++	{ "image/bdwlan.204", 0x66d8, 54, 1 },
++	{ "image/bdwlan.205", 0x66d8, 55, 1 },
++	{ "image/bdwlan.b04", 0x66d8, 56, 1 },
++	{ "image/bdwlan.b07", 0x66d8, 57, 1 },
++	{ "image/bdwlan.b09", 0x66d8, 58, 1 },
++	{ "image/bdwlan.b0a", 0x66d8, 59, 1 },
++	{ "image/bdwlan.b0b", 0x66d8, 60, 1 },
++	{ "image/bdwlan.b0d", 0x66d8, 61, 1 },
++	{ "image/bdwlan.b0e", 0x66d8, 62, 1 },
++	{ "image/bdwlan.b0f", 0x66d8, 63, 1 },
++	{ "image/bdwlan.b14", 0x66d8, 64, 1 },
++	{ "image/bdwlan.b15", 0x66d8, 65, 1 },
++	{ "image/bdwlan.b30", 0x66d8, 66, 1 },
++	{ "image/bdwlan.b31", 0x66d8, 67, 1 },
++	{ "image/bdwlan.b32", 0x66d8, 68, 1 },
++	{ "image/bdwlan.b33", 0x66d8, 69, 1 },
++	{ "image/bdwlan.b34", 0x66d8, 70, 1 },
++	{ "image/bdwlan.b35", 0x66d8, 71, 1 },
++	{ "image/bdwlan.b36", 0x66d8, 72, 1 },
++	{ "image/bdwlan.b37", 0x66d8, 73, 1 },
++	{ "image/bdwlan.b38", 0x66d8, 74, 1 },
++	{ "image/bdwlan.b39", 0x66d8, 75, 1 },
++	{ "image/bdwlan.b3a", 0x66d8, 76, 1 },
++	{ "image/bdwlan.b3c", 0x66d8, 77, 1 },
++	{ "image/bdwlan.b3d", 0x66d8, 78, 1 },
++	{ "image/bdwlan.b3e", 0x66d8, 79, 1 },
++	{ "image/bdwlan.b3f", 0x66d8, 80, 1 },
++	{ "image/bdwlan.b41", 0x66d8, 81, 1 },
++	{ "image/bdwlan.b42", 0x66d8, 82, 1 },
++	{ "image/bdwlan.b44", 0x66d8, 83, 1 },
++	{ "image/bdwlan.b45", 0x66d8, 84, 1 },
++	{ "image/bdwlan.b46", 0x66d8, 85, 1 },
++	{ "image/bdwlan.b47", 0x66d8, 86, 1 },
++	{ "image/bdwlan.b48", 0x66d8, 87, 1 },
++	{ "image/bdwlan.b49", 0x66d8, 88, 1 },
++	{ "image/bdwlan.b4a", 0x66d8, 89, 1 },
++	{ "image/bdwlan.b4b", 0x66d8, 90, 1 },
++	{ "image/bdwlan.b4c", 0x66d8, 91, 1 },
++	{ "image/bdwlan.b4d", 0x66d8, 92, 1 },
++	{ "image/bdwlan.b4e", 0x66d8, 93, 1 },
++	{ "image/bdwlan.b4f", 0x66d8, 94, 1 },
++	{ "image/bdwlan.b52", 0x66d8, 95, 1 },
++	{ "image/bdwlan.b53", 0x66d8, 96, 1 },
++	{ "image/bdwlan.b55", 0x66d8, 97, 1 },
++	{ "image/bdwlan.b57", 0x66d8, 98, 1 },
++	{ "image/bdwlan.b58", 0x66d8, 99, 1 },
++	{ "image/bdwlan.b59", 0x66d8, 100, 1 },
++	{ "image/bdwlan.b5a", 0x66d8, 101, 1 },
++	{ "image/bdwlan.b5b", 0x66d8, 102, 1 },
++	{ "image/bdwlan.b5c", 0x66d8, 103, 1 },
++	{ "image/bdwlan.b5d", 0x66d8, 104, 1 },
++	{ "image/bdwlan.b5f", 0x66d8, 105, 1 },
++	{ "image/bdwlan.b61", 0x66d8, 106, 1 },
++	{ "image/bdwlan.b63", 0x66d8, 107, 1 },
++	{ "image/bdwlan.b64", 0x66d8, 108, 1 },
++	{ "image/bdwlan.b65", 0x66d8, 109, 1 },
++	{ "image/bdwlan.b66", 0x66d8, 110, 1 },
++	{ "image/bdwlan.b68", 0x66d8, 111, 1 },
++	{ "image/bdwlan.b69", 0x66d8, 112, 1 },
++	{ "image/bdwlan.b70", 0x66d8, 113, 1 },
++	{ "image/bdwlan.b71", 0x66d8, 114, 1 },
++	{ "image/bdwlan.bin", 0x66d8, 115, 1 },
++	{ "image/bdwlan.moong", 0x66d8, 116, 1 },
++	{ "image/bdwlan.mooni", 0x66d8, 117, 1 },
++	{ "image/bdwlan.sunc", 0x66d8, 118, 1 },
++	{ "image/bdwlan.sung", 0x66d8, 119, 1 },
++	{ "image/bdwlan.suni", 0x66d8, 120, 1 },
++	{ "image/bdwlanu.b65", 0x66d8, 121, 1 },
++	{ "image/bdwlanu.b69", 0x66d8, 122, 1 },
++	{ "image/cardapp.b00", 0x134, 123, 1 },
++	{ "image/cardapp.b01", 0x1b28, 124, 1 },
++	{ "image/cardapp.b02", 0x877b, 125, 1 },
++	{ "image/cardapp.b03", 0x9a, 126, 1 },
++	{ "image/cardapp.b04", 0x230, 127, 1 },
++	{ "image/cardapp.b05", 0x154, 128, 1 },
++	{ "image/cardapp.b06", 0x98, 129, 1 },
++	{ "image/cardapp.b07", 0x1b9c, 130, 1 },
++	{ "image/cardapp.mdt", 0x1c5c, 131, 1 },
++	{ "image/cdsp.b00", 0x1d4, 132, 1 },
++	{ "image/cdsp.b01", 0x1c18, 133, 1 },
++	{ "image/cdsp.b02", 0x39998, 134, 1 },
++	{ "image/cdsp.b03", 0x1a07c, 135, 1 },
++	{ "image/cdsp.b04", 0x44c, 136, 1 },
++	{ "image/cdsp.b05", 0x211e3c, 137, 1 },
++	{ "image/cdsp.b06", 0x5a7c, 138, 1 },
++	{ "image/cdsp.b08", 0x6d404, 139, 1 },
++	{ "image/cdsp.b09", 0xa98, 140, 1 },
++	{ "image/cdsp.b11", 0xd694, 141, 1 },
++	{ "image/cdsp.mdt", 0x1dec, 142, 1 },
++	{ "image/cdspr.jsn", 0x193, 143, 1 },
++	{ "image/efs1.bin", 0x200, 144, 1 },
++	{ "image/efs2.bin", 0x200, 145, 1 },
++	{ "image/efs3.bin", 0x200, 146, 1 },
++	{ "image/eseservice.b00", 0x200, 147, 1 },
++	{ "image/eseservice.b01", 0x1b28, 148, 1 },
++	{ "image/eseservice.b02", 0x723c, 149, 1 },
++	{ "image/eseservice.b03", 0xe6, 150, 1 },
++	{ "image/eseservice.b04", 0xc78, 151, 1 },
++	{ "image/eseservice.b05", 0x168, 152, 1 },
++	{ "image/eseservice.b06", 0x130, 153, 1 },
++	{ "image/eseservice.b07", 0x17f6, 154, 1 },
++	{ "image/eseservice.mdt", 0x1d28, 155, 1 },
++	{ "image/featenabler.b00", 0x200, 156, 1 },
++	{ "image/featenabler.b01", 0x4dd8, 157, 1 },
++	{ "image/featenabler.b02", 0x9a6d, 158, 1 },
++	{ "image/featenabler.b03", 0xe7, 159, 1 },
++	{ "image/featenabler.b04", 0x380, 160, 1 },
++	{ "image/featenabler.b05", 0x1c0, 161, 1 },
++	{ "image/featenabler.b06", 0x130, 162, 1 },
++	{ "image/featenabler.b07", 0x2121, 163, 1 },
++	{ "image/featenabler.mdt", 0x4fd8, 164, 1 },
++	{ "image/fpctzappfingerprint64.b00", 0x200, 165, 1 },
++	{ "image/fpctzappfingerprint64.b01", 0x1b28, 166, 1 },
++	{ "image/fpctzappfingerprint64.b02", 0x1a0a00, 167, 1 },
++	{ "image/fpctzappfingerprint64.b03", 0x144, 168, 1 },
++	{ "image/fpctzappfingerprint64.b04", 0x1038e0, 169, 1 },
++	{ "image/fpctzappfingerprint64.b05", 0x468, 170, 1 },
++	{ "image/fpctzappfingerprint64.b06", 0x130, 171, 1 },
++	{ "image/fpctzappfingerprint64.b07", 0x24635, 172, 1 },
++	{ "image/fpctzappfingerprint64.mdt", 0x1d28, 173, 1 },
++	{ "image/goodixfp.b00", 0x134, 174, 1 },
++	{ "image/goodixfp.b01", 0x1b28, 175, 1 },
++	{ "image/goodixfp.b02", 0x4c35c0, 176, 1 },
++	{ "image/goodixfp.b03", 0x9b, 177, 1 },
++	{ "image/goodixfp.b04", 0x2a5484, 178, 1 },
++	{ "image/goodixfp.b05", 0x248, 179, 1 },
++	{ "image/goodixfp.b06", 0xa8, 180, 1 },
++	{ "image/goodixfp.b07", 0x2d453, 181, 1 },
++	{ "image/goodixfp.mdt", 0x1c5c, 182, 1 },
++	{ "image/gpqese.b00", 0x134, 183, 1 },
++	{ "image/gpqese.b01", 0x1b28, 184, 1 },
++	{ "image/gpqese.b02", 0x50f0, 185, 1 },
++	{ "image/gpqese.b03", 0xc4, 186, 1 },
++	{ "image/gpqese.b04", 0x22c, 187, 1 },
++	{ "image/gpqese.b05", 0xf8, 188, 1 },
++	{ "image/gpqese.b06", 0x98, 189, 1 },
++	{ "image/gpqese.b07", 0xd93, 190, 1 },
++	{ "image/gpqese.mdt", 0x1c5c, 191, 1 },
++	{ "image/gptauuid.xml", 0x1642, 192, 1 },
++	{ "image/haventkn.mbn", 0x2ec8e, 193, 1 },
++	{ "image/hdcpsrm.b00", 0x200, 194, 1 },
++	{ "image/hdcpsrm.b01", 0x1b28, 195, 1 },
++	{ "image/hdcpsrm.b02", 0x541d, 196, 1 },
++	{ "image/hdcpsrm.b03", 0xc2, 197, 1 },
++	{ "image/hdcpsrm.b04", 0x388, 198, 1 },
++	{ "image/hdcpsrm.b05", 0x1c0, 199, 1 },
++	{ "image/hdcpsrm.b06", 0x130, 200, 1 },
++	{ "image/hdcpsrm.b07", 0x137d, 201, 1 },
++	{ "image/hdcpsrm.mdt", 0x1d28, 202, 1 },
++	{ "image/loadalgota64.b00", 0x200, 203, 1 },
++	{ "image/loadalgota64.b01", 0x1a90, 204, 1 },
++	{ "image/loadalgota64.b02", 0xbdb2, 205, 1 },
++	{ "image/loadalgota64.b03", 0xc5, 206, 1 },
++	{ "image/loadalgota64.b04", 0x4c60, 207, 1 },
++	{ "image/loadalgota64.b05", 0x180, 208, 1 },
++	{ "image/loadalgota64.b06", 0x130, 209, 1 },
++	{ "image/loadalgota64.b07", 0x10a9, 210, 1 },
++	{ "image/loadalgota64.mdt", 0x1c90, 211, 1 },
++	{ "image/mfido.b00", 0x134, 212, 1 },
++	{ "image/mfido.b01", 0x1b28, 213, 1 },
++	{ "image/mfido.b02", 0x2bcd4, 214, 1 },
++	{ "image/mfido.b03", 0x92, 215, 1 },
++	{ "image/mfido.b04", 0xe420, 216, 1 },
++	{ "image/mfido.b05", 0x1b0, 217, 1 },
++	{ "image/mfido.b06", 0x98, 218, 1 },
++	{ "image/mfido.b07", 0x6ab1, 219, 1 },
++	{ "image/mfido.mdt", 0x1c5c, 220, 1 },
++	{ "image/mlipay.b00", 0x134, 221, 1 },
++	{ "image/mlipay.b01", 0x1b28, 222, 1 },
++	{ "image/mlipay.b02", 0xc5b1, 223, 1 },
++	{ "image/mlipay.b03", 0x93, 224, 1 },
++	{ "image/mlipay.b04", 0xa04, 225, 1 },
++	{ "image/mlipay.b05", 0x17c, 226, 1 },
++	{ "image/mlipay.b06", 0x98, 227, 1 },
++	{ "image/mlipay.b07", 0x238a, 228, 1 },
++	{ "image/mlipay.mdt", 0x1c5c, 229, 1 },
++	{ "image/modem.b00", 0x4b4, 230, 1 },
++	{ "image/modem.b01", 0x2068, 231, 1 },
++	{ "image/modem.b02", 0x2930, 232, 1 },
++	{ "image/modem.b03", 0x2460, 233, 1 },
++	{ "image/modem.b04", 0x3bd40, 234, 1 },
++	{ "image/modem.b05", 0x2c0a0, 235, 1 },
++	{ "image/modem.b06", 0x3e480, 236, 1 },
++	{ "image/modem.b07", 0xe3b0, 237, 1 },
++	{ "image/modem.b08", 0x2380c, 238, 1 },
++	{ "image/modem.b09", 0x60064, 239, 1 },
++	{ "image/modem.b10", 0x29aadc, 240, 1 },
++	{ "image/modem.b11", 0x9140, 241, 1 },
++	{ "image/modem.b12", 0x6000, 242, 1 },
++	{ "image/modem.b13", 0x290630, 243, 1 },
++	{ "image/modem.b14", 0x40000, 244, 1 },
++	{ "image/modem.b15", 0x39c000, 245, 1 },
++	{ "image/modem.b17", 0x23aeb8, 246, 1 },
++	{ "image/modem.b18", 0xa9cb0, 247, 1 },
++	{ "image/modem.b19", 0x2c1000, 248, 1 },
++	{ "image/modem.b20", 0x96e688, 249, 1 },
++	{ "image/modem.b21", 0xd0b994, 250, 1 },
++	{ "image/modem.b22", 0x7cc3ea, 251, 1 },
++	{ "image/modem.b24", 0x19180, 252, 1 },
++	{ "image/modem.b25", 0x241e040, 253, 1 },
++	{ "image/modem.b26", 0x118417, 254, 1 },
++	{ "image/modem.b27", 0x17000, 255, 1 },
++	{ "image/modem.b28", 0x2d, 256, 1 },
++	{ "image/modem.b29", 0xfa8, 257, 1 },
++	{ "image/modem.b30", 0x14044, 258, 1 },
++	{ "image/modem.b31", 0x1378, 259, 1 },
++	{ "image/modem.b32", 0xb0, 260, 1 },
++	{ "image/modem.b33", 0x72f48, 261, 1 },
++	{ "image/modem.b34", 0x104, 262, 1 },
++	{ "image/modem.mdt", 0x251c, 263, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/cn_hw.txt", 0x3b, 264, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/CN/mcfg_hw.mbn", 0x6ae8, 265, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/DSDS/mcfg_hw.mbn", 0x6aec, 266, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/DSDS_CDMALess/mcfg_hw.mbn", 0x69d8, 267, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/IN/mcfg_hw.mbn", 0x6ae8, 268, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/SS/mcfg_hw.mbn", 0x594c, 269, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/LA/SS_CDMALess/mcfg_hw.mbn", 0x58cc, 270, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/WD/DSSA/mcfg_hw.mbn", 0x65c0, 271, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/generic/common/Strait/STANDALONE/WD/SS/mcfg_hw.mbn", 0x65bc, 272, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/in_hw.txt", 0x3b, 273, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.dig", 0x20, 274, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt", 0x17c, 275, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/oem_hw.txt", 0x3d, 276, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_hw/ss_hw.txt", 0x3b, 277, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/AF/CellC/Commercial/SAfrica/mcfg_sw.mbn", 0xba74, 278, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/AF/MoroccoTel/Commercial/MA/mcfg_sw.mbn", 0xb98c, 279, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/BSNL/Commercial/India/mcfg_sw.mbn", 0xc4f8, 280, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/DCM/Commercial/mcfg_sw.mbn", 0x11e98, 281, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/IDEA/Commercial/India/mcfg_sw.mbn", 0xc318, 282, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/KDDI/Commercial/mcfg_sw.mbn", 0x10968, 283, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/Rakuten/Commercial/mcfg_sw.mbn", 0xe680, 284, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/Reliance/Commercial/mcfg_sw.mbn", 0x10dd8, 285, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/SBM/Commercial/mcfg_sw.mbn", 0xcd00, 286, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/airtel/Commercial/India/mcfg_sw.mbn", 0xc49c, 287, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/APAC/vodafone/Commercial/India/mcfg_sw.mbn", 0xc424, 288, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/AUNZ/Optus/Commercial/AU/mcfg_sw.mbn", 0xcefc, 289, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/AUNZ/Telstra/Commercial/mcfg_sw.mbn", 0xd248, 290, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/AUNZ/Vodafone/Commercial/mcfg_sw.mbn", 0xcb10, 291, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CBN/Commercial/Volte_OpenMkt/mcfg_sw.mbn", 0xe448, 292, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Commercial/Volte_OpenMkt/mcfg_sw.mbn", 0xe474, 293, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/AGNSS_LocTech/mcfg_sw.mbn", 0x6b04, 294, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/Conf_VoLTE/mcfg_sw.mbn", 0xd170, 295, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/EPS_Only/mcfg_sw.mbn", 0x5e1c, 296, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/LPP_LocTech/mcfg_sw.mbn", 0x6b0c, 297, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/Nsiot_4RX_VoLTE/mcfg_sw.mbn", 0xc990, 298, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/Nsiot_VoLTE/mcfg_sw.mbn", 0xcbd8, 299, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/RRLP_LocTech/mcfg_sw.mbn", 0x6b04, 300, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/TGL_Comb_Attach/mcfg_sw.mbn", 0x6010, 301, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CMCC/Lab/W_IRAT_Comb_Attach/mcfg_sw.mbn", 0x5e70, 302, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Commercial/OpenMkt/mcfg_sw.mbn", 0xc2d0, 303, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Commercial/VoLTE_OpenMkt/mcfg_sw.mbn", 0x1380c, 304, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Commercial/hVoLTE_OpenMkt/mcfg_sw.mbn", 0x1375c, 305, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/CTA/mcfg_sw.mbn", 0xb778, 306, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/EPS_Only_VoLTE_Conf/mcfg_sw.mbn", 0xf000, 307, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/NoAPN_Vo_Conf/mcfg_sw.mbn", 0xe874, 308, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/TEST/mcfg_sw.mbn", 0xbc50, 309, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/TEST_EPS_ONLY/mcfg_sw.mbn", 0xbb0c, 310, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/TEST_NO_APN/mcfg_sw.mbn", 0xb5f4, 311, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CT/Lab/VoLTE_Conf/mcfg_sw.mbn", 0xf1d8, 312, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CTM/Commercial/Macau/mcfg_sw.mbn", 0xc324, 313, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CU/Commercial/OpenMkt/mcfg_sw.mbn", 0x6a98, 314, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CU/Commercial/VoLTE/mcfg_sw.mbn", 0xd5b0, 315, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/CU/Lab/Test/mcfg_sw.mbn", 0x57c0, 316, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/China/GCF/Commercial/testlab/mcfg_sw.mbn", 0xcd54, 317, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/1and1/Commercial/DE/mcfg_sw.mbn", 0xc508, 318, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/4KA/Commercial/Slovakia/mcfg_sw.mbn", 0xc348, 319, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Austria/mcfg_sw.mbn", 0xc254, 320, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Belarus/mcfg_sw.mbn", 0xc7bc, 321, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Bulgaria/mcfg_sw.mbn", 0xc138, 322, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Croatia/mcfg_sw.mbn", 0xc294, 323, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Serbia/mcfg_sw.mbn", 0xccd8, 324, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/A1/Commercial/Slovenia/mcfg_sw.mbn", 0xc688, 325, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Bouygues/Commercial/France/mcfg_sw.mbn", 0xc834, 326, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DIGI/Commercial/Romania/mcfg_sw.mbn", 0xc3c0, 327, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Austria/mcfg_sw.mbn", 0xdd34, 328, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/CZ/mcfg_sw.mbn", 0xe5d0, 329, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Croatia/mcfg_sw.mbn", 0xdb78, 330, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Greece/mcfg_sw.mbn", 0xe1d8, 331, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Hungary/mcfg_sw.mbn", 0xdbb4, 332, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Macedonia/mcfg_sw.mbn", 0xd7c0, 333, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Montenegro/mcfg_sw.mbn", 0xd628, 334, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/NL/mcfg_sw.mbn", 0xda18, 335, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/PL/mcfg_sw.mbn", 0xdf74, 336, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Romania/mcfg_sw.mbn", 0xd604, 337, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/Commercial/Slovakia/mcfg_sw.mbn", 0xb4c8, 338, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/DT/VoLTE/Commercial/mcfg_sw.mbn", 0xd59c, 339, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/EE/Commercial/mcfg_sw.mbn", 0xcfc0, 340, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Elisa/Commercial/Estonia/mcfg_sw.mbn", 0xc350, 341, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Elisa/Commercial/FI/mcfg_sw.mbn", 0xcfa4, 342, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Fastweb/Commercial/Italy/mcfg_sw.mbn", 0xbd94, 343, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Free/Commercial/France/mcfg_sw.mbn", 0xcbe0, 344, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/Austria/mcfg_sw.mbn", 0xc038, 345, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/Denmark/mcfg_sw.mbn", 0xcad4, 346, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/IE/mcfg_sw.mbn", 0xdca4, 347, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/Italy/mcfg_sw.mbn", 0xc958, 348, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/SE/mcfg_sw.mbn", 0xd350, 349, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/H3G/Commercial/UK/mcfg_sw.mbn", 0xc310, 350, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/ICE/Commercial/Norway/mcfg_sw.mbn", 0xc75c, 351, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/KPN/Commercial/Netherland/mcfg_sw.mbn", 0xc8c8, 352, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Kyivstar/Commercial/Ukraine/mcfg_sw.mbn", 0xcfb4, 353, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Latvia/Commercial/BITE/mcfg_sw.mbn", 0xc348, 354, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Lifecell/Commercial/Ukraine/mcfg_sw.mbn", 0xd278, 355, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Lithuania/Commercial/BITE/mcfg_sw.mbn", 0xc350, 356, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Luxembourg/Commercial/Post/mcfg_sw.mbn", 0xc354, 357, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Lycamobile/Commercial/Italy/mcfg_sw.mbn", 0xc7e4, 358, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/MEO/Commercial/Portugal/mcfg_sw.mbn", 0xc520, 359, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/MTEL/Commercial/BA/mcfg_sw.mbn", 0xc58c, 360, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/MTS/Commercial/Belarus/mcfg_sw.mbn", 0xc91c, 361, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/MTS/Commercial/Serbia/mcfg_sw.mbn", 0xc4e4, 362, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/NOS/Commercial/Portugal/mcfg_sw.mbn", 0xd0a0, 363, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Ooredoo/Commercial/Qatar/mcfg_sw.mbn", 0xc7d8, 364, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Belgium/mcfg_sw.mbn", 0xc770, 365, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Caraibes/mcfg_sw.mbn", 0xc560, 366, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/France/mcfg_sw.mbn", 0xe1bc, 367, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Luxembourg/mcfg_sw.mbn", 0xc4f8, 368, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Moldova/mcfg_sw.mbn", 0xc38c, 369, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Poland/mcfg_sw.mbn", 0xe6a4, 370, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Reunion/mcfg_sw.mbn", 0xc520, 371, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Romania/mcfg_sw.mbn", 0xd460, 372, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Slovakia/mcfg_sw.mbn", 0xc92c, 373, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Orange/Commercial/Spain/mcfg_sw.mbn", 0xea24, 374, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/PLAY/Commercial/Poland/mcfg_sw.mbn", 0xdf54, 375, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/PLUS/Commercial/Poland/mcfg_sw.mbn", 0xd040, 376, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Plintron/Commercial/Italy/mcfg_sw.mbn", 0xc7d8, 377, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Proximus/Commercial/Belgium/mcfg_sw.mbn", 0xc9d8, 378, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Proximus/Commercial/Luxembourg/mcfg_sw.mbn", 0xc540, 379, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/SFR/Commercial/FR/mcfg_sw.mbn", 0xc0d0, 380, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Sberbank/Commercial/Russian/mcfg_sw.mbn", 0xc884, 381, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Sunrise/Commercial/Switzerland/mcfg_sw.mbn", 0xc354, 382, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Swisscom/Commercial/Swiss/mcfg_sw.mbn", 0xd378, 383, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/TDC/Commercial/Denmark/mcfg_sw.mbn", 0xc67c, 384, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/TIM/Commercial/Italy/mcfg_sw.mbn", 0xc244, 385, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/TIM/Commercial/Kena/mcfg_sw.mbn", 0xc23c, 386, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/Estonia/mcfg_sw.mbn", 0xbfe8, 387, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/Lithuania/mcfg_sw.mbn", 0xbbe0, 388, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/Litvia/mcfg_sw.mbn", 0xce0c, 389, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/NL/mcfg_sw.mbn", 0xe434, 390, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/Russia/mcfg_sw.mbn", 0xc4e4, 391, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Tele2/Commercial/Sweden/mcfg_sw.mbn", 0xb94c, 392, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telefonica/Commercial/CZ/mcfg_sw.mbn", 0xd874, 393, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telefonica/Commercial/DE/mcfg_sw.mbn", 0xc82c, 394, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telefonica/Commercial/SK/mcfg_sw.mbn", 0xdb58, 395, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telefonica/Commercial/Spain/mcfg_sw.mbn", 0xd1c0, 396, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telefonica/Commercial/UK/mcfg_sw.mbn", 0xc780, 397, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telekom/Commercial/Slovenia/mcfg_sw.mbn", 0xd358, 398, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telekom/Commercial/Turkey/mcfg_sw.mbn", 0xd8c8, 399, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telemach/Commercial/Slovenia/mcfg_sw.mbn", 0xc354, 400, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenet/Commercial/Belgium/mcfg_sw.mbn", 0xcbe0, 401, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Burma/mcfg_sw.mbn", 0xc478, 402, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Denmark/mcfg_sw.mbn", 0xd218, 403, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Finland/mcfg_sw.mbn", 0xd190, 404, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Montenegro/mcfg_sw.mbn", 0xc004, 405, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Norway/mcfg_sw.mbn", 0xc82c, 406, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telenor/Commercial/Sweden/mcfg_sw.mbn", 0xbff0, 407, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Denmark/mcfg_sw.mbn", 0xbfa8, 408, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Estonia/mcfg_sw.mbn", 0xc350, 409, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Finland/mcfg_sw.mbn", 0xd994, 410, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Lithuania/mcfg_sw.mbn", 0xc350, 411, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Norway/mcfg_sw.mbn", 0xd2bc, 412, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Telia/Commercial/Sweden/mcfg_sw.mbn", 0xd2e8, 413, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Turkcell/Commercial/Turkey/mcfg_sw.mbn", 0xc8a0, 414, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/VIVACOM/Commercial/Bulgaria/mcfg_sw.mbn", 0xd018, 415, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Albania/mcfg_sw.mbn", 0xc980, 416, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/CTC/mcfg_sw.mbn", 0xcd30, 417, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Greece/mcfg_sw.mbn", 0xd100, 418, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Hungary/mcfg_sw.mbn", 0xab70, 419, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Ireland/mcfg_sw.mbn", 0xcf44, 420, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Qatar/mcfg_sw.mbn", 0xce34, 421, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Commercial/Romania/mcfg_sw.mbn", 0xcb18, 422, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/M2M/Commercial/Global/mcfg_sw.mbn", 0xd708, 423, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/Non_VoLTE/mcfg_sw.mbn", 0x693c, 424, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/CZ/mcfg_sw.mbn", 0xc934, 425, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Germany/mcfg_sw.mbn", 0xdff4, 426, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Italy/mcfg_sw.mbn", 0xaacc, 427, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Netherlands/mcfg_sw.mbn", 0xccc8, 428, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Portugal/mcfg_sw.mbn", 0xadd0, 429, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/SAfrica/mcfg_sw.mbn", 0xcf5c, 430, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Spain/mcfg_sw.mbn", 0xc6b8, 431, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/Turkey/mcfg_sw.mbn", 0xc6c4, 432, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Vodafone/VoLTE/UK/mcfg_sw.mbn", 0xd190, 433, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Welcome/Commercial/Italy/mcfg_sw.mbn", 0xbc74, 434, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Wind/Commercial/Greece/mcfg_sw.mbn", 0xd34c, 435, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Yettel/Commercial/Bulgaria/mcfg_sw.mbn", 0xd284, 436, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Yettel/Commercial/Hungary/mcfg_sw.mbn", 0xc01c, 437, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Yettel/Commercial/Serbia/mcfg_sw.mbn", 0xcb84, 438, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/EU/Yoigo/Commercial/Spain/mcfg_sw.mbn", 0xc4ac, 439, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Korea/KT/Commercial_KT_LTE/mcfg_sw.mbn", 0xa070, 440, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Korea/LGU/Commercial/mcfg_sw.mbn", 0xa8bc, 441, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Korea/SKT/Commercial/mcfg_sw.mbn", 0xa8dc, 442, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/AMX/Commercial/MX/mcfg_sw.mbn", 0xd380, 443, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/AMX/Non_VoLTE/mcfg_sw.mbn", 0x3a20, 444, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Claro/Commercial/Chile/mcfg_sw.mbn", 0xfc18, 445, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Claro/Commercial/Colombia/mcfg_sw.mbn", 0xcb80, 446, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Claro/Commercial/Peru/mcfg_sw.mbn", 0x15390, 447, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Entel/Commercial/Chile/mcfg_sw.mbn", 0xc4f0, 448, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Entel/Commercial/Peru/mcfg_sw.mbn", 0x13020, 449, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Movistar/Commercial/Chile/mcfg_sw.mbn", 0xc320, 450, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/TIGO/Commercial/Columbia/mcfg_sw.mbn", 0xbf50, 451, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/TIM/Commercial/Brazil/mcfg_sw.mbn", 0xa540, 452, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Telefonica/Commercial/Colombia/mcfg_sw.mbn", 0xa900, 453, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Telefonica/Commercial/Peru/mcfg_sw.mbn", 0xec10, 454, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/Vivo/Commercial/Brazil/mcfg_sw.mbn", 0xc4f0, 455, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/WOM/Commercial/Chile/mcfg_sw.mbn", 0xc520, 456, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/LATAM/WOM/Commercial/Colombia/mcfg_sw.mbn", 0xc6d8, 457, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/DU/Commercial/UAE/mcfg_sw.mbn", 0xc540, 458, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Etisalat/Commercial/UAE/mcfg_sw.mbn", 0xd53c, 459, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Jazz/Commercial/Pakistan/mcfg_sw.mbn", 0xd168, 460, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Mobily/Commercial/SA/mcfg_sw.mbn", 0xc8c8, 461, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/STC/Commercial/SA/mcfg_sw.mbn", 0xc28c, 462, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Telenor/Commercial/Pakistan/mcfg_sw.mbn", 0xcf54, 463, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Zain/Commercial/SA/mcfg_sw.mbn", 0xc4a0, 464, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/MEA/Zong/Commercial/Pakistan/mcfg_sw.mbn", 0xcfec, 465, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/Commercial/Mexico/mcfg_sw.mbn", 0xc344, 466, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/FirstNet/mcfg_sw.mbn", 0xf280, 467, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/FirstNet_American_Samoa/mcfg_sw.mbn", 0xeff4, 468, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/FirstNet_Guam_CNMI/mcfg_sw.mbn", 0xefd8, 469, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/Non_VoLTE/mcfg_sw.mbn", 0x7774, 470, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/ATT/VoLTE/mcfg_sw.mbn", 0x14710, 471, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Altan/Commercial/Mexico/mcfg_sw.mbn", 0xc120, 472, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Axtel/Commercial/Mexico/mcfg_sw.mbn", 0xc348, 473, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Bell/Commercial/CA/mcfg_sw.mbn", 0xd324, 474, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/CBRS/Commercial/US/mcfg_sw.mbn", 0x5a94, 475, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Dish/Commercial/US/mcfg_sw.mbn", 0xd170, 476, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Movistar/Commercial/Mexico/mcfg_sw.mbn", 0x50ac, 477, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Rogers/Commercial/CA/mcfg_sw.mbn", 0xcbe0, 478, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Sprint/Commercial/mcfg_sw.mbn", 0xf870, 479, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Sprint/VoWiFi/mcfg_sw.mbn", 0xf864, 480, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Sprint/VoWiFi_A/mcfg_sw.mbn", 0xf86c, 481, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Sprint/VoWiFi_B/mcfg_sw.mbn", 0xf86c, 482, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/TMO/Commercial/mcfg_sw.mbn", 0xe850, 483, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Telus/Commercial/CA/mcfg_sw.mbn", 0xcf24, 484, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/USCC/Commercial/mcfg_sw.mbn", 0xcfe4, 485, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Verizon/CDMAless/mcfg_sw.mbn", 0x1367c, 486, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Verizon/IMSless/mcfg_sw.mbn", 0xaa5c, 487, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/NA/Verizon/hVoLTE/mcfg_sw.mbn", 0x14f30, 488, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Russia/Beeline/Gen_3GPP/mcfg_sw.mbn", 0xc928, 489, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Russia/MTS/Commercial/RU/mcfg_sw.mbn", 0xc338, 490, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Russia/MegaFon/Commercial/RU/mcfg_sw.mbn", 0xbfd0, 491, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SA/Brazil/Commercial/mcfg_sw.mbn", 0x36a8, 492, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/3HK/Commercial/HK/mcfg_sw.mbn", 0xc334, 493, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/AIS/Commercial/Thailand/mcfg_sw.mbn", 0xea78, 494, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/APT/Commercial/mcfg_sw.mbn", 0xc0bc, 495, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/CMHK/Commercial/HK/mcfg_sw.mbn", 0xbde4, 496, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/CUHK/Commercial/mcfg_sw.mbn", 0xc338, 497, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Celcom/Commercial/Malaysia/mcfg_sw.mbn", 0xdbc8, 498, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/ChunghwaTel/Commercial/TW/mcfg_sw.mbn", 0xce20, 499, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/DITO/Commercial/PH/mcfg_sw.mbn", 0xc8c4, 500, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/DTAC/Commercial/VoLTE/mcfg_sw.mbn", 0xc0c4, 501, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Digi/Commercial/Malaysia/mcfg_sw.mbn", 0xc33c, 502, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/FarEastOne/Commercial/mcfg_sw.mbn", 0xcfac, 503, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Globe/Commercial/PH/mcfg_sw.mbn", 0xc3a8, 504, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/HKT/Commercial/HK/mcfg_sw.mbn", 0xc034, 505, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Indosat/Commercial/ID/mcfg_sw.mbn", 0xd9b8, 506, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/M1/Commercial/SG/mcfg_sw.mbn", 0xc9b0, 507, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Maxis/Commercial/Malaysia/mcfg_sw.mbn", 0xd394, 508, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Metfone/Commercial/Cambodia/mcfg_sw.mbn", 0xbf50, 509, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Mytel/Commercial/Myanmar/mcfg_sw.mbn", 0xc9bc, 510, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/NT/Commercial/Thailand/mcfg_sw.mbn", 0xd1a4, 511, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/P1/Commercial/Malaysia/mcfg_sw.mbn", 0xa4e4, 512, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Seatel/Commercial/Cambodia/mcfg_sw.mbn", 0xbf24, 513, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Singtel/Commercial/Singapore/mcfg_sw.mbn", 0xcd78, 514, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/SmarTone/Commercial/HK/mcfg_sw.mbn", 0xc11c, 515, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Smart/Commercial/Cambodia/mcfg_sw.mbn", 0x1241c, 516, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Smart/Commercial/Philippine/mcfg_sw.mbn", 0xc3a0, 517, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Smartfren/Commercial/VoWiFi/mcfg_sw.mbn", 0xc920, 518, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Smartfren/Commercial/mcfg_sw.mbn", 0xc774, 519, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/StarHub/Commercial/SG/mcfg_sw.mbn", 0xc104, 520, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/TM/Commercial/mcfg_sw.mbn", 0xc418, 521, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/TPG/Commercial/Singapore/mcfg_sw.mbn", 0xc470, 522, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/TStar/Commercial/TW/mcfg_sw.mbn", 0xa424, 523, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Telkomsel/Commercial/ID/mcfg_sw.mbn", 0xc570, 524, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Truemove/Commercial/VoLTE/mcfg_sw.mbn", 0xc464, 525, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/UMobile/Commercial/Malaysia/mcfg_sw.mbn", 0xcb74, 526, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Viettel/Commercial/Vietnam/mcfg_sw.mbn", 0xc228, 527, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/Vinaphone/Commercial/Vietnam/mcfg_sw.mbn", 0xc778, 528, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/XL/Commercial/ID/mcfg_sw.mbn", 0xc4a0, 529, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/SEA/YTL/Commercial/mcfg_sw.mbn", 0xbec0, 530, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Test/ER_IOT/mcfg_sw.mbn", 0xc128, 531, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/Test/NK_IOT/mcfg_sw.mbn", 0xc094, 532, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/ROW/Commercial/mcfg_sw.mbn", 0xbda4, 533, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/generic/common/W_One/Commercial/mcfg_sw.mbn", 0xabc4, 534, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig", 0x20, 535, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt", 0x379c, 536, 1 },
++	{ "image/modem_pr/mcfg/configs/mcfg_sw/oem_sw.txt", 0x3444, 537, 1 },
++	{ "image/modem_pr/so/670_0_0.mbn", 0x2f318, 538, 1 },
++	{ "image/modem_pr/so/688_0_0.mbn", 0x31944, 539, 1 },
++	{ "image/modem_pr/so/689_0_0.mbn", 0x3a4b0, 540, 1 },
++	{ "image/modem_pr/so/690_0_0.mbn", 0x2f318, 541, 1 },
++	{ "image/modem_pr/so/691_0_0.mbn", 0x71fd8, 542, 1 },
++	{ "image/modem_pr/so/692_0_0.mbn", 0x6bb58, 543, 1 },
++	{ "image/modem_pr/so/693_0_0.mbn", 0xd5cb0, 544, 1 },
++	{ "image/modem_pr/so/694_0_0.mbn", 0xacec0, 545, 1 },
++	{ "image/modemr.jsn", 0x2cf, 546, 1 },
++	{ "image/modemuw.jsn", 0x2c9, 547, 1 },
++	{ "image/otrpapp.b00", 0x134, 548, 1 },
++	{ "image/otrpapp.b01", 0x1b28, 549, 1 },
++	{ "image/otrpapp.b02", 0x496c8, 550, 1 },
++	{ "image/otrpapp.b03", 0x98, 551, 1 },
++	{ "image/otrpapp.b04", 0x3a34, 552, 1 },
++	{ "image/otrpapp.b05", 0x22c, 553, 1 },
++	{ "image/otrpapp.b06", 0x98, 554, 1 },
++	{ "image/otrpapp.b07", 0xaf01, 555, 1 },
++	{ "image/otrpapp.mdt", 0x1c5c, 556, 1 },
++	{ "image/regdb.bin", 0x4b94, 557, 1 },
++	{ "image/rtic.mbn", 0x4d574, 558, 1 },
++	{ "image/secauth.b00", 0x134, 559, 1 },
++	{ "image/secauth.b01", 0x1b28, 560, 1 },
++	{ "image/secauth.b02", 0x5599, 561, 1 },
++	{ "image/secauth.b03", 0x98, 562, 1 },
++	{ "image/secauth.b04", 0x464, 563, 1 },
++	{ "image/secauth.b05", 0xe4, 564, 1 },
++	{ "image/secauth.b06", 0x98, 565, 1 },
++	{ "image/secauth.b07", 0x109b, 566, 1 },
++	{ "image/secauth.mdt", 0x1c5c, 567, 1 },
++	{ "image/smplap32.b00", 0x134, 568, 1 },
++	{ "image/smplap32.b01", 0x1b28, 569, 1 },
++	{ "image/smplap32.b02", 0x3ec84, 570, 1 },
++	{ "image/smplap32.b03", 0xcc, 571, 1 },
++	{ "image/smplap32.b04", 0x16853c, 572, 1 },
++	{ "image/smplap32.b05", 0x4bc, 573, 1 },
++	{ "image/smplap32.b06", 0x98, 574, 1 },
++	{ "image/smplap32.b07", 0xa7ef, 575, 1 },
++	{ "image/smplap32.mdt", 0x1c5c, 576, 1 },
++	{ "image/smplap64.b00", 0x200, 577, 1 },
++	{ "image/smplap64.b01", 0x1b28, 578, 1 },
++	{ "image/smplap64.b02", 0x4ab60, 579, 1 },
++	{ "image/smplap64.b03", 0xf8, 580, 1 },
++	{ "image/smplap64.b04", 0x16ab50, 581, 1 },
++	{ "image/smplap64.b05", 0x978, 582, 1 },
++	{ "image/smplap64.b06", 0x130, 583, 1 },
++	{ "image/smplap64.b07", 0x133c5, 584, 1 },
++	{ "image/smplap64.mdt", 0x1d28, 585, 1 },
++	{ "image/soter64.b00", 0x200, 586, 1 },
++	{ "image/soter64.b01", 0x1b28, 587, 1 },
++	{ "image/soter64.b02", 0xce6d, 588, 1 },
++	{ "image/soter64.b03", 0xc2, 589, 1 },
++	{ "image/soter64.b04", 0x840, 590, 1 },
++	{ "image/soter64.b05", 0x288, 591, 1 },
++	{ "image/soter64.b06", 0x130, 592, 1 },
++	{ "image/soter64.b07", 0x1b48, 593, 1 },
++	{ "image/soter64.mdt", 0x1d28, 594, 1 },
++	{ "image/strait/qdsp6m.qdb", 0x5b852c, 595, 1 },
++	{ "image/venus.b00", 0x2b4, 596, 1 },
++	{ "image/venus.b01", 0x1d68, 597, 1 },
++	{ "image/venus.b02", 0x124, 598, 1 },
++	{ "image/venus.b03", 0x14, 599, 1 },
++	{ "image/venus.b04", 0x14, 600, 1 },
++	{ "image/venus.b05", 0x14, 601, 1 },
++	{ "image/venus.b06", 0x14, 602, 1 },
++	{ "image/venus.b07", 0x18, 603, 1 },
++	{ "image/venus.b08", 0x10, 604, 1 },
++	{ "image/venus.b09", 0xa8390, 605, 1 },
++	{ "image/venus.b10", 0xdad0, 606, 1 },
++	{ "image/venus.b19", 0x20, 607, 1 },
++	{ "image/venus.mdt", 0x201c, 608, 1 },
++	{ "image/vsimapp.b00", 0x134, 609, 1 },
++	{ "image/vsimapp.b01", 0x1b28, 610, 1 },
++	{ "image/vsimapp.b02", 0x7c8b, 611, 1 },
++	{ "image/vsimapp.b03", 0xbb, 612, 1 },
++	{ "image/vsimapp.b04", 0x338, 613, 1 },
++	{ "image/vsimapp.b05", 0x114, 614, 1 },
++	{ "image/vsimapp.b06", 0x98, 615, 1 },
++	{ "image/vsimapp.b07", 0x157f, 616, 1 },
++	{ "image/vsimapp.mdt", 0x1c5c, 617, 1 },
++	{ "image/widevine.mbn", 0x2b2bd, 618, 1 },
++	{ "image/wlanmdsp.mbn", 0x3cbde8, 619, 1 },
++};
++
++static int
++fw_all_find(const char *path)
++{
++	for (unsigned i = 0; i < sizeof(fw_all) / sizeof(fw_all[0]); i++) {
++		if (strcmp(fw_all[i].path, path) == 0) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++/* read n bytes at off of file i from modem_a (extent by extent) */
++static bool
++fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
++{
++	uint64_t base = 0, done = 0;
++	for (unsigned k = 0; k < fw_all[i].next && done < n; k++) {
++		uint32_t eo = fw_ext[fw_all[i].ext + k].off, el = fw_ext[fw_all[i].ext + k].len;
++		if (off + done < base + el) {
++			uint64_t in = off + done - base, take = MIN((uint64_t)el - in, n - done);
++			if (sweet_ufs_read_part(fw_part, eo + in, (uint8_t *)dst + done, take) != 0) {
++				return false;
++			}
++			done += take;
++		}
++		base += el;
++	}
++	return done == n;
++}
++
++/* QMI */
++struct qmsg { uint8_t b[512]; uint32_t n; };
++
++static void
++qm_init(struct qmsg *m, uint16_t txn, uint16_t msg)
++{
++	m->b[0] = QMI_RESP;
++	memcpy(m->b + 1, &txn, 2);
++	memcpy(m->b + 3, &msg, 2);
++	m->n = 7;
++}
++
++static void
++qm_tlv(struct qmsg *m, uint8_t type, const void *v, uint16_t len)
++{
++	if (m->n + 3 + len > sizeof(m->b)) {
++		return;
++	}
++	m->b[m->n] = type;
++	memcpy(m->b + m->n + 1, &len, 2);
++	memcpy(m->b + m->n + 3, v, len);
++	m->n += 3 + len;
++}
++
++static void
++qm_result(struct qmsg *m, bool ok)
++{
++	uint16_t r[2] = { (uint16_t)(ok ? 0 : 1), (uint16_t)(ok ? 0 : 1) };
++	qm_tlv(m, 2, r, 4);
++}
++
++static void
++qm_send(struct qmsg *m, uint32_t src_port, uint32_t node, uint32_t port)
++{
++	uint16_t l = (uint16_t)(m->n - 7);
++	memcpy(m->b + 5, &l, 2);
++	qrtr_send(QRTR_TYPE_DATA, src_port, node, port, m->b, m->n);
++}
++
++static const uint8_t *
++qm_find(const uint8_t *d, uint32_t len, uint8_t type, uint16_t *tlen)
++{
++	uint32_t o = 7;
++	while (o + 3 <= len) {
++		uint16_t l;
++		memcpy(&l, d + o + 1, 2);
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (d[o] == type) {
++			*tlen = l;
++			return d + o + 3;
++		}
++		o += 3 + l;
++	}
++	return NULL;
++}
++
++static void
++qm_string(const uint8_t *d, uint32_t len, uint8_t type, char *out, size_t max)
++{
++	uint16_t l = 0;
++	const uint8_t *v = qm_find(d, len, type, &l);
++	out[0] = 0;
++	if (v != NULL) {
++		l = (uint16_t)MIN((size_t)l, max - 1);
++		memcpy(out, v, l);
++		out[l] = 0;
++	}
++}
++
++/* pd-mapper */
++static const struct { const char *svc, *domain; } pd_map[] = {
++	{ "tms/servreg",       "msm/modem/root_pd" },
++	{ "tms/pdr_enabled",   "msm/modem/root_pd" },
++	{ "gps/gps_service",   "msm/modem/root_pd" },
++	{ "kernel/elf_loader", "msm/modem/wlan_pd" },
++	{ "tms/servreg",       "msm/modem/wlan_pd" },
++	{ "wlan/fw",           "msm/modem/wlan_pd" },
++};
++static unsigned pd_reqs;
++
++static void
++pdm_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	struct qmsg m;
++	char name[80];
++	uint8_t list[256];
++	uint32_t n = 1, cnt = 0;
++	uint16_t v;
++
++	qm_init(&m, txn, msg);
++	if (msg != 0x21) {                      /* PFR etc.: just say OK */
++		LOG("t=%u ms: pd-mapper: msg %x", g_ms, msg);
++		qm_result(&m, true);
++		qm_send(&m, PORT_PDM, node, port);
++		return;
++	}
++	qm_string(d, len, 1, name, sizeof(name));
++	for (unsigned i = 0; i < sizeof(pd_map) / sizeof(pd_map[0]); i++) {
++		if (strcmp(pd_map[i].svc, name) == 0) {
++			uint32_t dl = (uint32_t)strlen(pd_map[i].domain), inst = 180, zero = 0;
++			list[n++] = (uint8_t)dl;
++			memcpy(list + n, pd_map[i].domain, dl);
++			n += dl;
++			memcpy(list + n, &inst, 4);
++			n += 4;
++			list[n++] = 0;                  /* service_data_valid */
++			memcpy(list + n, &zero, 4);
++			n += 4;
++			cnt++;
++		}
++	}
++	list[0] = (uint8_t)cnt;
++	qm_result(&m, true);
++	v = (uint16_t)cnt;
++	qm_tlv(&m, 0x10, &v, 2);
++	v = 1;
++	qm_tlv(&m, 0x11, &v, 2);
++	if (cnt != 0) {
++		qm_tlv(&m, 0x12, list, (uint16_t)n);
++	}
++	qm_send(&m, PORT_PDM, node, port);
++	pd_reqs++;
++	LOG("t=%u ms: pd-mapper: \"%s\" -> %u domain(s)", g_ms, name, cnt);
++}
++
++/* tftp */
++#define OP_RRQ   1
++#define OP_WRQ   2
++#define OP_DATA  3
++#define OP_ACK   4
++#define OP_ERROR 5
++#define OP_OACK  6
++
++struct tftp_sess {
++	bool used, write;
++	uint32_t port, node, rport;
++	int fi;                                 /* fw_all index, -1 = none */
++	int rw;                                 /* /readwrite file in RAM, -1 = none */
++	uint64_t size, sent;
++	uint32_t blk, rsize, wsize, seek;
++};
++static struct tftp_sess sess[16];
++static uint32_t next_sess_port = PORT_SESS;
++static unsigned tftp_reqs, tftp_missing, tftp_writes;
++
++struct rw_file { char path[96]; uint8_t *data; uint32_t size, cap; };
++static struct rw_file rw_files[12];
++
++static int
++rw_find(const char *path, bool create)
++{
++	for (int i = 0; i < 12; i++) {
++		if (rw_files[i].path[0] != 0 && strcmp(rw_files[i].path, path) == 0) {
++			return i;
++		}
++	}
++	for (int i = 0; create && i < 12; i++) {
++		if (rw_files[i].path[0] == 0) {
++			strlcpy(rw_files[i].path, path, sizeof(rw_files[i].path));
++			return i;
++		}
++	}
++	return -1;
++}
++
++static bool
++rw_write(int r, uint64_t off, const uint8_t *src, uint32_t n)
++{
++	struct rw_file *f = &rw_files[r];
++	uint64_t end = off + n;
++	if (off > 0x100000 || n > 0x100000) {
++		return false;
++	}
++	if (end > f->cap) {
++		uint32_t cap = (uint32_t)MAX(end, (uint64_t)f->cap * 2);
++		uint8_t *d = (uint8_t *)IOMalloc(cap);
++		if (d == NULL) {
++			return false;
++		}
++		bzero(d, cap);
++		if (f->data != NULL) {
++			memcpy(d, f->data, f->size);
++			IOFree(f->data, f->cap);
++		}
++		f->data = d;
++		f->cap = cap;
++	}
++	memcpy(f->data + off, src, n);
++	f->size = (uint32_t)MAX((uint64_t)f->size, end);
++	return true;
++}
++
++static void
++tftp_send(struct tftp_sess *s, const void *p, uint32_t len)
++{
++	qrtr_send(QRTR_TYPE_DATA, s->port, s->node, s->rport, p, len);
++}
++
++static void
++tftp_error(struct tftp_sess *s, uint16_t code, const char *msg)
++{
++	uint8_t b[64] = { 0, OP_ERROR, (uint8_t)(code >> 8), (uint8_t)code };
++	uint32_t l = (uint32_t)strlcpy((char *)b + 4, msg, sizeof(b) - 4) + 1;
++	tftp_send(s, b, 4 + l);
++}
++
++static void
++tftp_close(struct tftp_sess *s)
++{
++	bzero(s, sizeof(*s));
++}
++
++/* tqftpserv tftp_send_data() */
++static bool
++tftp_data(struct tftp_sess *s, uint32_t block, uint64_t offset, uint32_t resp_size)
++{
++	uint8_t *b = (uint8_t *)IOMalloc(s->blk + 4);
++	uint32_t n = s->blk, send;
++
++	if (b == NULL) {
++		return false;
++	}
++	b[0] = 0; b[1] = OP_DATA; b[2] = (uint8_t)(block >> 8); b[3] = (uint8_t)block;
++	if (offset >= s->size) {
++		n = 0;
++	} else {
++		n = (uint32_t)MIN((uint64_t)n, s->size - offset);
++		if (s->rw >= 0) {
++			memcpy(b + 4, rw_files[s->rw].data + offset, n);
++		} else if (!fw_all_read(s->fi, offset, b + 4, n)) {
++			LOG("tftp sess %x: read FAILED at %llu", s->port, offset);
++			IOFree(b, s->blk + 4);
++			tftp_error(s, 0, "Read error");
++			return false;
++		}
++	}
++	send = 4 + n;
++	if (resp_size != 0) {
++		if (4 + resp_size > send) {
++			IOFree(b, s->blk + 4);
++			return false;
++		}
++		send = 4 + resp_size;
++	}
++	tftp_send(s, b, send);
++	s->sent += send - 4;
++	IOFree(b, s->blk + 4);
++	return true;
++}
++
++static char *
++tftp_opt(char *p, char *end, const char *name, uint64_t val)
++{
++	char num[24];
++	snprintf(num, sizeof(num), "%llu", val);
++	size_t a = strlen(name) + 1, b = strlen(num) + 1;
++	if (p + a + b > end) {
++		return p;
++	}
++	memcpy(p, name, a);
++	memcpy(p + a, num, b);
++	return p + a + b;
++}
++
++/* the modem's path -> fw_all path: /readonly/firmware/image/x -> image/x */
++static bool
++tftp_map(const char *path, char *out, size_t max)
++{
++	static const char *pre[] = {
++		"/readonly/firmware/image/", "/readonly/vendor/firmware_mnt/image/", "/readonly/vendor/firmware/",
++	};
++	const char *rest = NULL;
++	size_t k;
++
++	for (unsigned i = 0; i < 3; i++) {
++		if (strncmp(path, pre[i], strlen(pre[i])) == 0) {
++			rest = path + strlen(pre[i]);
++			strlcpy(out, "image/", max);
++			break;
++		}
++	}
++	if (rest == NULL && strncmp(path, "/readonly/firmware/", 19) == 0) {
++		rest = path + 19;
++		out[0] = 0;
++	}
++	if (rest == NULL) {
++		return false;
++	}
++	k = strlen(out);
++	for (; *rest != 0 && k + 1 < max; rest++) {
++		char c = *rest;
++		out[k++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
++	}
++	out[k] = 0;
++	return true;
++}
++
++static uint32_t
++dec(const char *p)
++{
++	uint32_t v = 0;
++	while (*p >= '0' && *p <= '9') {
++		v = v * 10 + (uint32_t)(*p++ - '0');
++	}
++	return v;
++}
++
++static void
++tftp_request(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
++{
++	char buf[512], *p, *end, *file, *mode, oack[256], *o, path[128];
++	uint16_t op = (uint16_t)(d[0] << 8 | d[1]);
++	struct tftp_sess *s = NULL;
++	bool opts, want_tsize = false;
++	uint32_t timeoutms = 1000;
++
++	if (len < 4 || len >= sizeof(buf)) {
++		return;
++	}
++	memcpy(buf, d, len);
++	buf[len] = 0;
++	end = buf + len;
++	file = buf + 2;
++	mode = file + strlen(file) + 1;
++	if (mode >= end) {
++		return;
++	}
++	p = mode + strlen(mode) + 1;
++	opts = p < end;
++	for (unsigned i = 0; i < 16; i++) {
++		if (!sess[i].used) {
++			s = &sess[i];
++			break;
++		}
++	}
++	if (s == NULL) {
++		LOG("tftp: out of sessions");
++		return;
++	}
++	bzero(s, sizeof(*s));
++	s->used = true;
++	s->write = op == OP_WRQ;
++	s->port = next_sess_port++;
++	s->node = node;
++	s->rport = port;
++	s->blk = 512;
++	s->wsize = 1;
++	s->rw = -1;
++	s->fi = -1;
++	while (p < end) {
++		char *name = p, *val = p + strlen(p) + 1;
++		if (val >= end) {
++			break;
++		}
++		uint32_t v = dec(val);
++		if (strcmp(name, "blksize") == 0) {
++			s->blk = MAX(8u, MIN(v, 16384u));
++		} else if (strcmp(name, "timeoutms") == 0) {
++			timeoutms = v;
++		} else if (strcmp(name, "tsize") == 0) {
++			want_tsize = true;
++		} else if (strcmp(name, "rsize") == 0) {
++			s->rsize = v;
++		} else if (strcmp(name, "wsize") == 0) {
++			s->wsize = MAX(1u, v);
++		} else if (strcmp(name, "seek") == 0) {
++			s->seek = v;
++		}
++		p = val + strlen(val) + 1;
++	}
++	tftp_reqs++;
++	if (strncmp(file, "/readwrite/", 11) == 0) {
++		s->rw = rw_find(file, s->write);
++	}
++	if (s->write) {
++		tftp_writes++;
++		LOG("t=%u ms: tftp WRQ %s seek %u%s", g_ms, file, s->seek, s->rw < 0 ? " (no RAM slot, dropped)" : "");
++		if (s->rw >= 0 && s->seek == 0) {
++			rw_files[s->rw].size = 0;       /* a write from the start replaces the file */
++		}
++	} else if (s->rw >= 0) {
++		s->size = rw_files[s->rw].size;
++		LOG("t=%u ms: tftp RRQ %s (RAM, %llu B)", g_ms, file, s->size);
++	} else {
++		if (!tftp_map(file, path, sizeof(path)) || (s->fi = fw_all_find(path)) < 0) {
++			tftp_missing++;
++			LOG("t=%u ms: tftp RRQ %s: not found", g_ms, file);
++			tftp_error(s, 1, "file not found");
++			tftp_close(s);
++			return;
++		}
++		s->size = fw_all[s->fi].size;
++		LOG("t=%u ms: tftp RRQ %s seek %u rsize %u blk %u w %u (%llu B)", g_ms, path, s->seek, s->rsize, s->blk, s->wsize, s->size);
++	}
++	if (!opts) {
++		if (s->write) {
++			uint8_t ack[4] = { 0, OP_ACK, 0, 0 };
++			tftp_send(s, ack, 4);
++		} else {
++			tftp_data(s, 1, 0, 0);
++		}
++		return;
++	}
++	o = oack;
++	*o++ = 0;
++	*o++ = OP_OACK;
++	o = tftp_opt(o, oack + sizeof(oack), "blksize", s->blk);
++	o = tftp_opt(o, oack + sizeof(oack), "timeoutms", timeoutms);
++	if (want_tsize && !s->write) {
++		o = tftp_opt(o, oack + sizeof(oack), "tsize", s->size);
++	}
++	o = tftp_opt(o, oack + sizeof(oack), "wsize", s->wsize);
++	if (s->rsize != 0) {
++		o = tftp_opt(o, oack + sizeof(oack), "rsize", s->rsize);
++	}
++	if (s->seek != 0) {
++		o = tftp_opt(o, oack + sizeof(oack), "seek", s->seek);
++	}
++	tftp_send(s, oack, (uint32_t)(o - oack));
++}
++
++/* traffic on a session port: ACKs for reads, DATA for writes (tqftpserv handle_reader) */
++static bool
++tftp_session(uint32_t dst_port, const uint8_t *d, uint32_t len)
++{
++	struct tftp_sess *s = NULL;
++	for (unsigned i = 0; i < 16; i++) {
++		if (sess[i].used && sess[i].port == dst_port) {
++			s = &sess[i];
++			break;
++		}
++	}
++	if (s == NULL || len < 4) {
++		return s != NULL;
++	}
++	uint16_t op = (uint16_t)(d[0] << 8 | d[1]), blk = (uint16_t)(d[2] << 8 | d[3]);
++	if (op == OP_ERROR) {
++		/* rsize 0 + tsize is a stat: the modem ends it with ERROR 9 "End of Transfer" */
++		if (blk != 9) {
++			LOG("t=%u ms: tftp sess %x: modem ERROR %u after %llu B", g_ms, s->port, blk, s->sent);
++		}
++		tftp_close(s);
++		return true;
++	}
++	if (s->write) {
++		if (op == OP_DATA) {
++			uint32_t payload = len - 4;
++			if (s->rw >= 0 && blk >= 1) {
++				(void)rw_write(s->rw, s->seek + (uint64_t)(blk - 1) * s->blk, d + 4, payload);
++			}
++			if ((blk % s->wsize) == 0 || payload < s->blk) {
++				uint8_t ack[4] = { 0, OP_ACK, (uint8_t)(blk >> 8), (uint8_t)blk };
++				tftp_send(s, ack, 4);
++			}
++			if (payload < s->blk) {
++				tftp_close(s);
++			}
++		}
++		return true;
++	}
++	if (op != OP_ACK) {
++		tftp_error(s, 4, "Expected ACK opcode");
++		tftp_close(s);
++		return true;
++	}
++	if (s->rsize == 0) {
++		/* the whole file: blocks until a short one */
++		uint64_t total = s->size > s->seek ? s->size - s->seek : 0;
++		uint32_t last = (uint32_t)(total / s->blk) + 1;
++		if ((uint32_t)blk >= last) {
++			tftp_close(s);
++			return true;
++		}
++		for (uint32_t i = blk + 1u; i <= blk + s->wsize && i <= last; i++) {
++			if (!tftp_data(s, i, s->seek + (uint64_t)(i - 1) * s->blk, 0)) {
++				break;
++			}
++		}
++		return true;
++	}
++	if ((uint64_t)blk * s->blk > s->rsize) {
++		tftp_close(s);
++		return true;
++	}
++	for (uint32_t i = blk; i < blk + s->wsize; i++) {
++		uint64_t off = s->seek + (uint64_t)i * s->blk;
++		uint32_t rs = (i + 1) * s->blk > s->rsize ? s->rsize % s->blk : 0;
++		if (!tftp_data(s, i + 1, off, rs) || (i + 1) * s->blk > s->rsize) {
++			break;
++		}
++	}
++	return true;
++}
++
++/* rmtfs */
++#define RMTFS_BUF_SIZE      0x280000            /* DTB qcom,rmtfs_sharedmem size */
++#define VMID_HLOS           3
++#define VMID_MSS_MSA        15
++#define VMID_NAV            0x2B
++#define PERM_RW             6
++
++static const struct { const char *path, *part; } rmtfs_parts[] = {
++	{ "/boot/modem_fs1", "modemst1" },
++	{ "/boot/modem_fs2", "modemst2" },
++	{ "/boot/modem_fsc", "fsc" },
++	{ "/boot/modem_fsg", "fsg" },
++};
++static uint64_t rmtfs_pa;
++static uint8_t *rmtfs_va;
++static unsigned rmtfs_reads, rmtfs_writes, rmtfs_err;
++
++/* hyp_assign_phys: give the buffer to HLOS + modem + nav (SCM 0x0C/0x16) */
++static uint64_t
++scm_assign_to_modem(uint64_t addr, uint64_t size)
++{
++	static const uint32_t vmids[] = { VMID_HLOS, VMID_MSS_MSA, VMID_NAV };
++	uint64_t pa = 0, res = 0;
++	uint64_t *p = (uint64_t *)pool_alloc(0x1000, &pa);
++
++	if (p == NULL) {
++		return ~0ull;
++	}
++	p[0] = addr;                                /* 0x000: mem map {addr, size} */
++	p[1] = size;
++	uint32_t *src = (uint32_t *)(p + 8);        /* 0x040: src vmids */
++	src[0] = VMID_HLOS;
++	uint32_t *dst = (uint32_t *)(p + 16);       /* 0x080: {vmid, perm, ctx(8), ctx_size, unused} x3 */
++	for (unsigned i = 0; i < 3; i++) {
++		dst[6 * i] = vmids[i];
++		dst[6 * i + 1] = PERM_RW;
++	}
++	p[32] = 4;                                  /* 0x100: extended args: src size */
++	p[33] = pa + 0x80;                          /* dest */
++	p[34] = 3 * 24;                             /* dest size */
++	p[35] = 0;
++	mb();
++	uint64_t args[8] = { SCM_FN(0x0C, 0x16), 7 | (1 << 4) | (1 << 8) | (1 << 12), pa, 16, pa + 0x40, pa + 0x100, 0, 0 };
++	smc(args);
++	for (unsigned n = 0; args[0] == 1 && n < 100000; n++) {
++		uint64_t again[8] = { 1, 7 | (1 << 4) | (1 << 8) | (1 << 12), pa, 16, pa + 0x40, pa + 0x100, args[6], 0 };
++		memcpy(args, again, sizeof(args));
++		smc(args);
++	}
++	res = args[1];
++	LOG("SCM assign %llx+%llx to modem: ret=%llx res=%llx", addr, size, args[0], res);
++	return args[0] != 0 ? args[0] : res;
++}
++
++static void
++rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	struct qmsg m;
++	char path[64];
++	uint16_t l = 0;
++	const uint8_t *v;
++	uint32_t caller = 0, i;
++	bool ok = true;
++
++	qm_init(&m, txn, msg);
++	v = qm_find(d, len, 1, &l);
++	if (msg != 1 && v != NULL && l >= 4) {
++		memcpy(&caller, v, 4);
++	}
++	switch (msg) {
++	case 1:                                     /* OPEN */
++		qm_string(d, len, 1, path, sizeof(path));
++		for (i = 0; i < 4; i++) {
++			if (strcmp(path, rmtfs_parts[i].path) == 0) {
++				break;
++			}
++		}
++		if (i < 4) {
++			uint8_t probe[16];
++			ok = sweet_ufs_read_part(rmtfs_parts[i].part, 0, probe, sizeof(probe)) == 0;
++		} else {
++			ok = false;
++		}
++		LOG("t=%u ms: rmtfs: open %s -> %s", g_ms, path, ok ? rmtfs_parts[i].part : "FAILED");
++		qm_result(&m, ok);
++		if (ok) {
++			caller = i + 1;
++			qm_tlv(&m, 0x10, &caller, 4);
++		}
++		break;
++	case 2:                                     /* CLOSE */
++		qm_result(&m, true);
++		break;
++	case 3: {                                   /* RW_IOVEC */
++		uint16_t l2 = 0;
++		const uint8_t *dir = qm_find(d, len, 2, &l2);
++		const uint8_t *iov = qm_find(d, len, 3, &l2);
++		bool write = dir != NULL && *dir != 0;
++		ok = caller >= 1 && caller <= 4 && iov != NULL && rmtfs_pa != 0;
++		for (i = 0; ok && i < iov[0]; i++) {
++			uint32_t e[3];                      /* sector, phys, count */
++			memcpy(e, iov + 1 + 12 * i, 12);
++			uint64_t bytes = (uint64_t)e[2] * 512;
++			if (e[1] < rmtfs_pa || e[1] + bytes > rmtfs_pa + RMTFS_BUF_SIZE) {
++				ok = false;
++				break;
++			}
++			if (write) {
++				rmtfs_writes++;                 /* never written to the phone's EFS */
++			} else {
++				ok = sweet_ufs_read_part(rmtfs_parts[caller - 1].part, (uint64_t)e[0] * 512,
++				    rmtfs_va + (e[1] - rmtfs_pa), bytes) == 0;
++				rmtfs_reads++;
++			}
++		}
++		if (!ok && ++rmtfs_err <= 3) {
++			LOG("t=%u ms: rmtfs: iovec caller %u %s FAILED", g_ms, caller, write ? "write" : "read");
++		}
++		qm_result(&m, ok);
++		break;
++	}
++	case 4: {                                   /* ALLOC_BUFF */
++		if (rmtfs_pa == 0) {
++			rmtfs_va = (uint8_t *)pool_alloc(RMTFS_BUF_SIZE, &rmtfs_pa);   /* the modem owns it from now on */
++			if (rmtfs_va == NULL) {
++				rmtfs_pa = 0;
++			} else {
++				(void)scm_assign_to_modem(rmtfs_pa, RMTFS_BUF_SIZE);
++			}
++		}
++		LOG("t=%u ms: rmtfs: alloc for caller %u -> %llx", g_ms, caller, rmtfs_pa);
++		ok = rmtfs_pa != 0;
++		qm_result(&m, ok);
++		if (ok) {
++			uint64_t a = rmtfs_pa;
++			qm_tlv(&m, 0x10, &a, 8);
++		}
++		break;
++	}
++	case 5: {                                   /* GET_DEV_ERROR */
++		uint8_t st = 0;
++		qm_result(&m, true);
++		qm_tlv(&m, 0x10, &st, 1);
++		break;
++	}
++	default:
++		LOG("t=%u ms: rmtfs: msg %x", g_ms, msg);
++		qm_result(&m, false);
++		break;
++	}
++	qm_send(&m, PORT_RMTFS, node, port);
++}
++
++static void
++svc_announce(void)
++{
++	static const uint32_t svc[][3] = {
++		{ 0x40, 0x101, PORT_PDM },              /* servreg-locator, version 0x101 instance 0 */
++		{ 4096, 1,     PORT_TFTP },             /* tftp */
++		{ 14,   1,     PORT_RMTFS },            /* rmtfs */
++	};
++	for (unsigned i = 0; i < 3; i++) {
++		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, svc[i][0], svc[i][1], QRTR_NODE_APPS, svc[i][2] };
++		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
++	}
++	LOG("t=%u ms: announced pd-mapper 0x40, tftp 0x1000, rmtfs 0x0e", g_ms);
++}
++
++static bool
++svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *data, uint32_t len)
++{
++	if (dst_port == PORT_TFTP) {
++		if (len >= 2 && (data[1] == OP_RRQ || data[1] == OP_WRQ)) {
++			tftp_request(src_node, src_port, data, len);
++		}
++		return true;
++	}
++	if (dst_port >= PORT_SESS && dst_port < PORT_SESS + 0x10000) {
++		return tftp_session(dst_port, data, len);
++	}
++	if (len < 7 || data[0] != QMI_REQ) {
++		return false;
++	}
++	uint16_t txn, msg;
++	memcpy(&txn, data + 1, 2);
++	memcpy(&msg, data + 3, 2);
++	if (dst_port == PORT_PDM) {
++		pdm_rx(src_node, src_port, txn, msg, data, len);
++		return true;
++	}
++	if (dst_port == PORT_RMTFS) {
++		rmtfs_rx(src_node, src_port, txn, msg, data, len);
++		return true;
++	}
++	return false;
++}
++
++static void
++svc_summary(void)
++{
++	LOG("services: pd-mapper %u reqs; tftp %u reqs (%u missing, %u writes); rmtfs reads %u writes %u (not kept) errors %u",
++	    pd_reqs, tftp_reqs, tftp_missing, tftp_writes, rmtfs_reads, rmtfs_writes, rmtfs_err);
++}
++
+ /*
+  * After auth_and_reset: watch the modem's "slave-kernel" entry (bit0 fatal, bit1 ready,
+  * bit2 handover) and answer its IPA power query ("valid, AP IPA power off"): unanswered,
+@@ -430,7 +3015,20 @@
+ 		return;
+ 	}
+ 	ipa_out = smp2p_add_out(out, "ipa", 0);
++	bool glink = false;
+ 	for (unsigned ms = 0; ms < seconds * 1000; ms++) {
++		if (ready && !glink) {
++			glink = glink_start(part);
++			if (!glink) {
++				ready = false;  /* no retry */
++			}
++		}
++		if (glink) {
++			glink_poll(part, ms);
++		}
++		if (glink && ms == 3000) {
++			glink_summary();                /* early, before the iOS UI covers the console */
++		}
+ 		if (in == NULL) {
+ 			uint32_t sz = 0;
+ 			in = (struct smp2p_hdr *)smem_get(part, ITEM_SMP2P_IN, &sz);
+@@ -463,6 +3061,9 @@
+ 					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
+ 				}
+ 				LOG("modem crash reason: %s", why != NULL ? buf : "(none)");
++				if (glink) {
++					glink_summary();
++				}
+ 				return;
+ 			}
+ 		}
+@@ -478,6 +3079,9 @@
+ 		IOSleep(1);
+ 	}
+ 	LOG("watch done: slave-kernel %08x, %s", sk_last, ready ? "READY" : "NOT ready");
++	if (glink) {
++		glink_summary();
++	}
+ }
+ 
+ /* ---------------------------------------------------------------- PAS boot */
